@@ -1,0 +1,154 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+
+	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
+
+	"github.com/morrisraybrooks/cozen/internal/agent/core"
+	"github.com/morrisraybrooks/cozen/internal/api/handler"
+	"github.com/morrisraybrooks/cozen/internal/api/middleware"
+	"github.com/morrisraybrooks/cozen/internal/proxy"
+)
+
+// Handler holds all API handlers
+type Handler struct {
+	AgentHandler    *handler.AgentHandler
+	ProxyHandler    *handler.ProxyHandler
+	WebSocketHandler *handler.WebSocketHandler
+	AuthHandler     *handler.AuthHandler
+	AuthConfig      *middleware.AuthConfig
+	Logger          *logrus.Entry
+}
+
+// NewHandler creates a new API handler
+func NewHandler(proxyServer *proxy.Server) (*Handler, error) {
+	// Create agent orchestrator (simplified for Phase 1)
+	// Full implementation will be added in later phases
+	orchestrator := core.NewAgentOrchestrator(nil, nil, nil, map[string]interface{}{})
+
+	// Create WebSocket handler
+	wsHandler := handler.NewWebSocketHandler()
+	wsHandler.Run()
+
+	// Create auth handler with default config
+	authConfig := middleware.DefaultAuthConfig()
+	authHandler := handler.NewAuthHandler(authConfig)
+
+	h := &Handler{
+		AgentHandler:    handler.NewAgentHandler(orchestrator),
+		ProxyHandler:    handler.NewProxyHandler(proxyServer),
+		WebSocketHandler: wsHandler,
+		AuthHandler:     authHandler,
+		AuthConfig:      authConfig,
+		Logger:          logrus.WithField("component", "api"),
+	}
+
+	return h, nil
+}
+
+// RegisterRoutes registers all API routes
+func RegisterRoutes(router *mux.Router, h *Handler) {
+	// Create auth middleware
+	authMiddleware := middleware.AuthMiddleware(h.AuthConfig)
+	adminMiddleware := middleware.AdminMiddleware
+	roleMiddleware := middleware.RoleMiddleware
+
+	// ========== PUBLIC ROUTES (No Authentication Required) ==========
+
+	// Health checks
+	router.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"status": "ok"}`))
+	}).Methods("GET")
+
+	router.HandleFunc("/api/ws/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"status": "ok", "ws_clients": ` + fmt.Sprint(h.WebSocketHandler.GetClientCount()) + `}`))
+	}).Methods("GET")
+
+	// Authentication routes
+	h.AuthHandler.RegisterRoutes(router)
+
+	// ========== PROTECTED ROUTES (Authentication Required) ==========
+
+	// Apply auth middleware to all protected routes
+	protectedRouter := router.PathPrefix("/api").Subrouter()
+	protectedRouter.Use(authMiddleware)
+
+	// Agent routes
+	protectedRouter.HandleFunc("/agents", h.AgentHandler.ListAgents).Methods("GET")
+	protectedRouter.HandleFunc("/agents/{id}", h.AgentHandler.GetAgent).Methods("GET")
+	protectedRouter.HandleFunc("/agents/{id}/status", h.AgentHandler.GetAgentStatus).Methods("GET")
+	protectedRouter.HandleFunc("/agents/{id}/state", h.AgentHandler.GetAgentState).Methods("GET")
+	protectedRouter.HandleFunc("/agents/{id}/stop", h.AgentHandler.StopAgent).Methods("POST")
+	protectedRouter.HandleFunc("/agents/{id}/start", h.AgentHandler.StartAgent).Methods("POST")
+
+	// Proxy routes
+	h.ProxyHandler.RegisterRoutes(protectedRouter)
+
+	// WebSocket routes
+	h.WebSocketHandler.RegisterRoutes(protectedRouter)
+
+	// User routes (require authentication)
+	protectedRouter.HandleFunc("/auth/me", h.AuthHandler.GetCurrentUser).Methods("GET")
+	protectedRouter.HandleFunc("/auth/logout", h.AuthHandler.Logout).Methods("POST")
+
+	// ========== ADMIN ROUTES (Admin Privileges Required) ==========
+
+	// Create admin subrouter
+	adminRouter := protectedRouter.PathPrefix("").Subrouter()
+	adminRouter.Use(adminMiddleware)
+
+	// User management (admin only)
+	adminRouter.HandleFunc("/auth/users", h.AuthHandler.ListUsers).Methods("GET")
+	adminRouter.HandleFunc("/auth/users/{id}", h.AuthHandler.GetUser).Methods("GET")
+	adminRouter.HandleFunc("/auth/users", h.AuthHandler.CreateUser).Methods("POST")
+	adminRouter.HandleFunc("/auth/users/{id}", h.AuthHandler.UpdateUser).Methods("PUT")
+	adminRouter.HandleFunc("/auth/users/{id}", h.AuthHandler.DeleteUser).Methods("DELETE")
+
+	// API key management (admin only)
+	adminRouter.HandleFunc("/auth/api-keys", h.AuthHandler.ListAPIKeys).Methods("GET")
+	adminRouter.HandleFunc("/auth/api-keys", h.AuthHandler.CreateAPIKey).Methods("POST")
+	adminRouter.HandleFunc("/auth/api-keys/{key}", h.AuthHandler.RevokeAPIKey).Methods("DELETE")
+
+	// Agent management (admin only)
+	adminRouter.HandleFunc("/agents/{id}/stop", h.AgentHandler.StopAgent).Methods("POST")
+	adminRouter.HandleFunc("/agents/{id}/start", h.AgentHandler.StartAgent).Methods("POST")
+
+	// ========== ROLE-BASED ROUTES ==========
+
+	// Operator routes (require operator role)
+	operatorRouter := protectedRouter.PathPrefix("").Subrouter()
+	operatorRouter.Use(roleMiddleware([]string{"operator", "admin"}))
+
+	// Operator can execute agents
+	operatorRouter.HandleFunc("/agents/{id}/start", h.AgentHandler.StartAgent).Methods("POST")
+
+	// ========== SERVE STATIC FILES ==========
+
+	// Serve embedded Next.js console
+	router.PathPrefix("/").HandlerFunc(h.ServeConsole)
+}
+
+// ServeConsole serves the embedded Next.js console
+func (h *Handler) ServeConsole(w http.ResponseWriter, r *http.Request) {
+	// Redirect to the web console
+	http.Redirect(w, r, "/console/", http.StatusFound)
+}
+
+// GetAuthConfig returns the authentication configuration
+func (h *Handler) GetAuthConfig() *middleware.AuthConfig {
+	return h.AuthConfig
+}
+
+// SetAuthConfig sets the authentication configuration
+func (h *Handler) SetAuthConfig(config *middleware.AuthConfig) {
+	h.AuthConfig = config
+	// Update the auth handler's config if it exists
+	if h.AuthHandler != nil {
+		h.AuthHandler = handler.NewAuthHandler(config)
+	}
+}

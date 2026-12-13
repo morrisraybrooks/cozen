@@ -1,0 +1,585 @@
+package planner
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/morrisraybrooks/cozen/internal/agent/core"
+)
+
+// MockGraphClient implements core.GraphClient for testing
+type MockGraphClient struct {
+	Nodes   []*core.Node
+	Edges   []*core.Edge
+	LastErr error
+}
+
+func (m *MockGraphClient) CreateNode(ctx context.Context, nodeType string, data map[string]interface{}) (*core.Node, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	node := &core.Node{
+		ID:        "node-" + string(rune(len(m.Nodes)+1)),
+		Type:      nodeType,
+		Data:      data,
+		Metadata:  make(map[string]interface{}),
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	m.Nodes = append(m.Nodes, node)
+	return node, nil
+}
+
+func (m *MockGraphClient) GetNode(ctx context.Context, id string) (*core.Node, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	for _, n := range m.Nodes {
+		if n.ID == id {
+			return n, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *MockGraphClient) UpdateNode(ctx context.Context, id string, data map[string]interface{}) (*core.Node, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	for i, n := range m.Nodes {
+		if n.ID == id {
+			m.Nodes[i].Data = data
+			return m.Nodes[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *MockGraphClient) QueryNodes(ctx context.Context, filters map[string]interface{}, limit, offset int) ([]*core.Node, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	var result []*core.Node
+	for _, n := range m.Nodes {
+		// Filter by type if specified
+		if t, ok := filters["type"].(string); ok {
+			if n.Type != t {
+				continue
+			}
+		}
+		// Filter by goal_id if specified
+		if goalID, ok := filters["goal_id"].(string); ok {
+			if n.Data["goal_id"] != goalID {
+				continue
+			}
+		}
+		result = append(result, n)
+	}
+	return result, nil
+}
+
+func (m *MockGraphClient) CreateEdge(ctx context.Context, sourceID, targetID, edgeType string, properties map[string]interface{}) (*core.Edge, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	edge := &core.Edge{
+		ID:         "edge-" + string(rune(len(m.Edges)+1)),
+		SourceID:   sourceID,
+		TargetID:   targetID,
+		Type:       edgeType,
+		Properties: properties,
+		CreatedAt:  time.Now(),
+	}
+	m.Edges = append(m.Edges, edge)
+	return edge, nil
+}
+
+func (m *MockGraphClient) QueryEdges(ctx context.Context, sourceID, targetID, edgeType *string) ([]*core.Edge, error) {
+	if m.LastErr != nil {
+		return nil, m.LastErr
+	}
+	return m.Edges, nil
+}
+
+func (m *MockGraphClient) DeleteNode(ctx context.Context, id string) error {
+	if m.LastErr != nil {
+		return m.LastErr
+	}
+	return nil
+}
+
+func (m *MockGraphClient) DeleteEdge(ctx context.Context, id string) error {
+	if m.LastErr != nil {
+		return m.LastErr
+	}
+	return nil
+}
+
+// MockLLMClient implements core.LLMClient for testing
+type MockLLMClient struct{}
+
+func (m *MockLLMClient) SendRequest(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
+	return &core.LLMResponse{
+		Content: "{}",
+	}, nil
+}
+
+func (m *MockLLMClient) SendStreamingRequest(ctx context.Context, req core.LLMRequest) (<-chan core.LLMResponse, error) {
+	return nil, nil
+}
+
+// TestAgent_Creation tests agent creation
+func TestAgent_Creation(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{}
+
+	agent := NewAgent(graphClient, llmClient, config)
+
+	if agent == nil {
+		t.Fatal("NewAgent returned nil")
+	}
+
+	if agent.GetType() != core.AgentTypePlanner {
+		t.Errorf("Expected agent type %s, got %s", core.AgentTypePlanner, agent.GetType())
+	}
+
+	if agent.GetID() == "" {
+		t.Error("Agent ID should not be empty")
+	}
+}
+
+// TestCreateIntentsRuleBased tests rule-based intent creation
+func TestCreateIntentsRuleBased(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{
+		MaxIntentsPerCycle: 10,
+		MaxActiveIntents:    20,
+	}
+	agent := NewAgent(graphClient, llmClient, config)
+
+	goals := []*core.Goal{
+		{
+			ID:   "goal-1",
+			Title: "Perform a vulnerability scan on 192.168.1.1",
+			ScopeBoundaries: map[string]interface{}{
+				"target":      "192.168.1.1",
+				"target_type": "ip",
+			},
+		},
+		{
+			ID:   "goal-2",
+			Title: "Enumerate network services on example.com",
+			ScopeBoundaries: map[string]interface{}{
+				"target":      "example.com",
+				"target_type": "domain",
+			},
+		},
+		{
+			ID:   "goal-3",
+			Title: "Test web application at https://app.example.com",
+			ScopeBoundaries: map[string]interface{}{
+				"target":      "https://app.example.com",
+				"target_type": "url",
+			},
+		},
+		{
+			ID:   "goal-4",
+			Title: "General security assessment",
+			ScopeBoundaries: map[string]interface{}{
+				"target":      "10.0.0.1",
+				"target_type": "ip",
+			},
+		},
+	}
+
+	tests := []struct {
+		name     string
+		goal     *core.Goal
+		wantMin  int  // Minimum number of intents expected
+		wantMax  int  // Maximum number of intents expected
+		checkFn  func([]*core.Intent) bool
+	}{
+		{
+			name:    "vulnerability scan",
+			goal:    goals[0],
+			wantMin: 1,
+			wantMax: 2,
+			checkFn: func(intents []*core.Intent) bool {
+				for _, i := range intents {
+					if strings.Contains(i.Title, "Vulnerability") || strings.Contains(i.Title, "Scan") {
+						return true
+					}
+				}
+				return false
+			},
+		},
+		{
+			name:    "network enumeration",
+			goal:    goals[1],
+			wantMin: 1,
+			wantMax: 2,
+			checkFn: func(intents []*core.Intent) bool {
+				for _, i := range intents {
+					if strings.Contains(i.Title, "Enumeration") || strings.Contains(i.Title, "Network") {
+						return true
+					}
+				}
+				return false
+			},
+		},
+		{
+			name:    "web testing",
+			goal:    goals[2],
+			wantMin: 1,
+			wantMax: 2,
+			checkFn: func(intents []*core.Intent) bool {
+				for _, i := range intents {
+					if strings.Contains(i.Title, "Web") || strings.Contains(i.Title, "Application") {
+						return true
+					}
+				}
+				return false
+			},
+		},
+		{
+			name:    "general assessment",
+			goal:    goals[3],
+			wantMin: 1,
+			wantMax: 1,
+			checkFn: func(intents []*core.Intent) bool {
+				for _, i := range intents {
+					if strings.Contains(i.Title, "General") {
+						return true
+					}
+				}
+				return false
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			intents, err := agent.createIntentsRuleBased(context.Background(), tt.goal)
+			if err != nil {
+				t.Fatalf("createIntentsRuleBased failed: %v", err)
+			}
+
+			if len(intents) < tt.wantMin {
+				t.Errorf("Expected at least %d intents, got %d", tt.wantMin, len(intents))
+			}
+
+			if len(intents) > tt.wantMax {
+				t.Errorf("Expected at most %d intents, got %d", tt.wantMax, len(intents))
+			}
+
+			if !tt.checkFn(intents) {
+				t.Errorf("Intent check failed for %s", tt.name)
+			}
+
+			// Verify intent structure
+			for _, intent := range intents {
+				if intent.ID == "" {
+					t.Error("Intent ID should not be empty")
+				}
+				if intent.GoalID != tt.goal.ID {
+					t.Errorf("Expected GoalID %s, got %s", tt.goal.ID, intent.GoalID)
+				}
+				if intent.Title == "" {
+					t.Error("Intent title should not be empty")
+				}
+				if intent.Status != string(core.IntentStatusPending) {
+					t.Errorf("Expected status pending, got %s", intent.Status)
+				}
+				if intent.Priority <= 0 {
+					t.Error("Intent priority should be positive")
+				}
+			}
+		})
+	}
+}
+
+// TestIsGoalComplete tests goal completion checking
+func TestIsGoalComplete(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{}
+	agent := NewAgent(graphClient, llmClient, config)
+
+	// Create a goal with completed status
+	completedGoal := &core.Goal{
+		ID:     "goal-1",
+		Status: "completed",
+	}
+
+	// Create a goal with pending status
+	pendingGoal := &core.Goal{
+		ID:     "goal-2",
+		Status: "pending",
+	}
+
+	t.Run("completed goal", func(t *testing.T) {
+		result := agent.isGoalComplete(context.Background(), completedGoal)
+		if !result {
+			t.Error("Expected completed goal to be complete")
+		}
+	})
+
+	t.Run("pending goal with no intents", func(t *testing.T) {
+		result := agent.isGoalComplete(context.Background(), pendingGoal)
+		if result {
+			t.Error("Expected pending goal to be incomplete")
+		}
+	})
+
+	t.Run("pending goal with completed intent", func(t *testing.T) {
+		// Add an intent node for this goal
+		graphClient.Nodes = append(graphClient.Nodes, &core.Node{
+			ID:   "intent-1",
+			Type: "intent",
+			Data: map[string]interface{}{
+				"goal_id": "goal-2",
+				"status":  "completed",
+			},
+		})
+
+		result := agent.isGoalComplete(context.Background(), pendingGoal)
+		if !result {
+			t.Error("Expected goal with completed intent to be complete")
+		}
+	})
+
+	t.Run("pending goal with incomplete intent", func(t *testing.T) {
+		// Clear and add an incomplete intent
+		graphClient.Nodes = []*core.Node{
+			{
+				ID:   "intent-1",
+				Type: "intent",
+				Data: map[string]interface{}{
+					"goal_id": "goal-2",
+					"status":  "pending",
+				},
+			},
+		}
+
+		result := agent.isGoalComplete(context.Background(), pendingGoal)
+		if result {
+			t.Error("Expected goal with pending intent to be incomplete")
+		}
+	})
+}
+
+// TestLoadPendingGoals tests loading pending goals
+func TestLoadPendingGoals(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{}
+	agent := NewAgent(graphClient, llmClient, config)
+
+	// Add some goal nodes
+	graphClient.Nodes = []*core.Node{
+		{
+			ID:   "goal-1",
+			Type: "goal",
+			Data: map[string]interface{}{
+				"title":       "Test Goal 1",
+				"status":      "pending",
+				"target":      "192.168.1.1",
+				"target_type": "ip",
+			},
+		},
+		{
+			ID:   "goal-2",
+			Type: "goal",
+			Data: map[string]interface{}{
+				"title":       "Test Goal 2",
+				"status":      "completed",
+				"target":      "example.com",
+				"target_type": "domain",
+			},
+		},
+		{
+			ID:   "goal-3",
+			Type: "goal",
+			Data: map[string]interface{}{
+				"title":       "Test Goal 3",
+				"status":      "pending",
+				"target":      "10.0.0.1",
+				"target_type": "ip",
+			},
+		},
+	}
+
+	goals, err := agent.LoadPendingGoals(context.Background())
+	if err != nil {
+		t.Fatalf("LoadPendingGoals failed: %v", err)
+	}
+
+	// Should return 2 pending goals (goal-1 and goal-3)
+	if len(goals) != 2 {
+		t.Errorf("Expected 2 goals, got %d", len(goals))
+	}
+
+	// Verify goal IDs
+	goalIDs := make(map[string]bool)
+	for _, g := range goals {
+		goalIDs[g.ID] = true
+	}
+	if !goalIDs["goal-1"] || !goalIDs["goal-3"] {
+		t.Error("Expected goal-1 and goal-3")
+	}
+	if goalIDs["goal-2"] {
+		t.Error("Should not include completed goal-2")
+	}
+}
+
+// TestStoreIntent tests intent storage
+func TestStoreIntent(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{}
+	agent := NewAgent(graphClient, llmClient, config)
+
+	// First, create a goal node
+	goalNode := &core.Node{
+		ID:   "goal-1",
+		Type: "goal",
+		Data: map[string]interface{}{
+			"title": "Test Goal",
+			"status": "pending",
+		},
+	}
+	graphClient.Nodes = append(graphClient.Nodes, goalNode)
+
+	// Create an intent node
+	intentNode := &core.Node{
+		ID:   "intent-1",
+		Type: "intent",
+		Data: map[string]interface{}{
+			"goal_id": "goal-1",
+			"title":   "Test Intent",
+			"status":  "pending",
+		},
+	}
+
+	// Store the intent
+	err := agent.storeIntent(context.Background(), intentNode)
+	if err != nil {
+		t.Fatalf("storeIntent failed: %v", err)
+	}
+
+	// Should have created intent node
+	if len(graphClient.Nodes) < 2 {
+		t.Error("Expected intent node to be created")
+	}
+
+	// Should have created edge
+	if len(graphClient.Edges) < 1 {
+		t.Error("Expected edge to be created")
+	}
+
+	// Verify edge connects goal to intent
+	if len(graphClient.Edges) > 0 {
+		edge := graphClient.Edges[0]
+		if edge.SourceID != "goal-1" {
+			t.Errorf("Expected source ID goal-1, got %s", edge.SourceID)
+		}
+		if edge.TargetID != "intent-1" {
+			t.Errorf("Expected target ID intent-1, got %s", edge.TargetID)
+		}
+		if edge.Type != "contains" {
+			t.Errorf("Expected edge type contains, got %s", edge.Type)
+		}
+	}
+}
+
+// TestExtractString tests the extractString helper
+func TestExtractString(t *testing.T) {
+	tests := []struct {
+		name string
+		m    map[string]interface{}
+		key  string
+		want string
+	}{
+		{
+			name: "string value",
+			m:    map[string]interface{}{"key": "value"},
+			key:  "key",
+			want: "value",
+		},
+		{
+			name: "missing key",
+			m:    map[string]interface{}{"other": "value"},
+			key:  "key",
+			want: "",
+		},
+		{
+			name: "non-string value",
+			m:    map[string]interface{}{"key": 123},
+			key:  "key",
+			want: "",
+		},
+		{
+			name: "nil map",
+			m:    nil,
+			key:  "key",
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractString(tt.m, tt.key)
+			if got != tt.want {
+				t.Errorf("extractString(%v, %s) = %s, want %s", tt.m, tt.key, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestUpdateGoalStatus tests goal status update
+func TestUpdateGoalStatus(t *testing.T) {
+	graphClient := &MockGraphClient{}
+	llmClient := &MockLLMClient{}
+	config := &Config{}
+	agent := NewAgent(graphClient, llmClient, config)
+
+	// Create a goal node
+	goalNode := &core.Node{
+		ID:   "goal-1",
+		Type: "goal",
+		Data: map[string]interface{}{
+			"title":  "Test Goal",
+			"status": "pending",
+		},
+	}
+	graphClient.Nodes = append(graphClient.Nodes, goalNode)
+
+	// Create goal
+	goal := &core.Goal{
+		ID:        "goal-1",
+		Title:     "Test Goal",
+		Status:    "completed",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+
+	// Update status
+	err := agent.updateGoalStatus(context.Background(), goal)
+	if err != nil {
+		t.Fatalf("updateGoalStatus failed: %v", err)
+	}
+
+	// Verify node was updated
+	if len(graphClient.Nodes) != 1 {
+		t.Error("Expected 1 node")
+	}
+
+	updatedNode := graphClient.Nodes[0]
+	if updatedNode.Data["status"] != "completed" {
+		t.Errorf("Expected status completed, got %v", updatedNode.Data["status"])
+	}
+}

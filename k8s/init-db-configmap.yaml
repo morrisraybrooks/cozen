@@ -1,0 +1,180 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cozen-init-db
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: init-db
+data:
+  # PostgreSQL initialization script
+  # This runs when the database container starts for the first time
+  init-db.sql: |
+    -- Create database extensions
+    CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+    
+    -- Create schemas
+    CREATE SCHEMA IF NOT EXISTS cozen;
+    
+    -- Set search path
+    SET search_path TO cozen, public;
+    
+    -- Create tables
+    CREATE TABLE IF NOT EXISTS sessions (
+      id SERIAL PRIMARY KEY,
+      session_id VARCHAR(255) UNIQUE NOT NULL,
+      user_id VARCHAR(255),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      expires_at TIMESTAMP,
+      data JSONB,
+      is_active BOOLEAN DEFAULT TRUE
+    );
+    
+    CREATE TABLE IF NOT EXISTS captures (
+      id SERIAL PRIMARY KEY,
+      session_id VARCHAR(255) NOT NULL,
+      capture_id VARCHAR(255) UNIQUE NOT NULL,
+      url TEXT NOT NULL,
+      method VARCHAR(10) NOT NULL,
+      headers JSONB,
+      request_body TEXT,
+      response_body TEXT,
+      status_code INTEGER,
+      response_headers JSONB,
+      captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      tags VARCHAR(255)[]
+    );
+    
+    CREATE TABLE IF NOT EXISTS findings (
+      id SERIAL PRIMARY KEY,
+      capture_id VARCHAR(255) REFERENCES captures(capture_id),
+      session_id VARCHAR(255),
+      title TEXT NOT NULL,
+      description TEXT,
+      severity VARCHAR(50),
+      category VARCHAR(100),
+      target TEXT,
+      raw_output TEXT,
+      details JSONB,
+      discovered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE TABLE IF NOT EXISTS agents (
+      id SERIAL PRIMARY KEY,
+      agent_id VARCHAR(255) UNIQUE NOT NULL,
+      agent_type VARCHAR(100) NOT NULL,
+      status VARCHAR(50) NOT NULL,
+      config JSONB,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE TABLE IF NOT EXISTS plugins (
+      id SERIAL PRIMARY KEY,
+      plugin_id VARCHAR(255) UNIQUE NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      description TEXT,
+      command TEXT,
+      args TEXT[],
+      category VARCHAR(100),
+      tags VARCHAR(255)[],
+      enabled BOOLEAN DEFAULT TRUE,
+      is_safe BOOLEAN DEFAULT TRUE,
+      timeout INTEGER DEFAULT 30,
+      working_dir VARCHAR(255),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE TABLE IF NOT EXISTS executions (
+      id SERIAL PRIMARY KEY,
+      execution_id VARCHAR(255) UNIQUE NOT NULL,
+      plugin_id VARCHAR(255) REFERENCES plugins(plugin_id),
+      command TEXT,
+      args TEXT[],
+      working_dir VARCHAR(255),
+      stdout TEXT,
+      stderr TEXT,
+      exit_code INTEGER,
+      status VARCHAR(50) NOT NULL,
+      duration INTEGER,
+      started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      completed_at TIMESTAMP,
+      findings JSONB
+    );
+    
+    -- Create indexes for performance
+    CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_captures_session_id ON captures(session_id);
+    CREATE INDEX IF NOT EXISTS idx_captures_capture_id ON captures(capture_id);
+    CREATE INDEX IF NOT EXISTS idx_findings_capture_id ON findings(capture_id);
+    CREATE INDEX IF NOT EXISTS idx_findings_session_id ON findings(session_id);
+    CREATE INDEX IF NOT EXISTS idx_agents_agent_id ON agents(agent_id);
+    CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
+    CREATE INDEX IF NOT EXISTS idx_plugins_plugin_id ON plugins(plugin_id);
+    CREATE INDEX IF NOT EXISTS idx_plugins_category ON plugins(category);
+    CREATE INDEX IF NOT EXISTS idx_executions_execution_id ON executions(execution_id);
+    CREATE INDEX IF NOT EXISTS idx_executions_plugin_id ON executions(plugin_id);
+    CREATE INDEX IF NOT EXISTS idx_executions_status ON executions(status);
+    
+    -- Create users table for authentication
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      username VARCHAR(255) UNIQUE NOT NULL,
+      email VARCHAR(255) UNIQUE,
+      password_hash TEXT NOT NULL,
+      roles VARCHAR(255)[] NOT NULL,
+      is_admin BOOLEAN DEFAULT FALSE,
+      is_enabled BOOLEAN DEFAULT TRUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      last_login TIMESTAMP
+    );
+    
+    -- Create refresh tokens table
+    CREATE TABLE IF NOT EXISTS refresh_tokens (
+      id SERIAL PRIMARY KEY,
+      token VARCHAR(255) UNIQUE NOT NULL,
+      user_id INTEGER REFERENCES users(id),
+      expires_at TIMESTAMP NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      is_revoked BOOLEAN DEFAULT FALSE
+    );
+    
+    -- Create API keys table
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id SERIAL PRIMARY KEY,
+      key VARCHAR(255) UNIQUE NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      description TEXT,
+      user_id INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      is_active BOOLEAN DEFAULT TRUE
+    );
+    
+    -- Create default admin user
+    INSERT INTO users (username, email, password_hash, roles, is_admin, is_enabled) 
+    VALUES ('admin', 'admin@cozen.local', '$2a$10$xJwL5v5z3b3Z3b3Z3b3Z3u', ARRAY['admin', 'operator'], TRUE, TRUE)
+    ON CONFLICT (username) DO NOTHING;
+    
+    -- Create default operator user
+    INSERT INTO users (username, email, password_hash, roles, is_admin, is_enabled) 
+    VALUES ('operator', 'operator@cozen.local', '$2a$10$xJwL5v5z3b3Z3b3Z3b3Z3u', ARRAY['operator'], FALSE, TRUE)
+    ON CONFLICT (username) DO NOTHING;
+    
+    -- Create API key for service authentication
+    INSERT INTO api_keys (key, name, description, is_active) 
+    VALUES ('cozen-service-key', 'Service Account', 'Default service account key', TRUE)
+    ON CONFLICT (key) DO NOTHING;
+    
+    COMMENT ON TABLE sessions IS 'User sessions for the web interface';
+    COMMENT ON TABLE captures IS 'Captured HTTP requests and responses';
+    COMMENT ON TABLE findings IS 'Discovered vulnerabilities and findings';
+    COMMENT ON TABLE agents IS 'Penetration testing agents';
+    COMMENT ON TABLE plugins IS 'Custom security tool plugins';
+    COMMENT ON TABLE executions IS 'Plugin execution history';
+    COMMENT ON TABLE users IS 'User accounts for authentication';
+    COMMENT ON TABLE refresh_tokens IS 'Refresh tokens for JWT authentication';
+    COMMENT ON TABLE api_keys IS 'API keys for service-to-service authentication';

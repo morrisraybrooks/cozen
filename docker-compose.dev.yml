@@ -1,0 +1,102 @@
+version: '3.8'
+
+# Development overrides for Cozen Harness
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.dev.yml up
+
+services:
+  postgres:
+    # Development PostgreSQL configuration
+    ports:
+      - "5432:5432"  # Expose for local development
+    environment:
+      POSTGRES_USER: cozen
+      POSTGRES_PASSWORD: cozen
+      POSTGRES_DB: cozen
+      POSTGRES_HOST_AUTH_METHOD: trust
+    # Use host network for easier debugging
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  cozen:
+    # Development Cozen configuration
+    environment:
+      # Development database configuration
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=cozen
+      - DATABASE_USER=cozen
+      - DATABASE_PASSWORD=cozen
+      
+      # Development server configuration
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=8080
+      - PROXY_PORT=8081
+      
+      # Development authentication
+      - JWT_SECRET=dev-secret-change-in-production
+      - JWT_EXPIRATION=24h
+      - REFRESH_EXPIRATION=168h
+      
+      # Development logging (text format for debugging)
+      - LOG_LEVEL=debug
+      - LOG_FORMAT=text
+      
+      # Development mode
+      - ENVIRONMENT=development
+    
+    # Mount source code for live reload (development only)
+    volumes:
+      - ./:/app:rw
+      - /app/tmp
+      - /app/bin
+      - /app/vendor
+    
+    # Build with cache for faster development
+    build:
+      cache_from:
+        - cozen-harness:latest
+    
+    # Expose additional ports for development
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      - "2345:2345"  # Debug port
+    
+    # Development-specific environment
+    environment:
+      - DEVELOPMENT=true
+      - HOT_RELOAD=true
+    
+    # Disable health check in development (faster startup)
+    healthcheck:
+      disable: true
+    
+    # Use host network for easier debugging
+    network_mode: bridge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # Development database management tool (optional)
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: cozen-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@cozen.local
+      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    depends_on:
+      - postgres
+    networks:
+      - cozen-network
+    restart: unless-stopped
+    profiles:
+      - tools
+
+# Development volumes
+volumes:
+  pgadmin-data:
+    driver: local

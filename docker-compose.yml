@@ -1,0 +1,118 @@
+version: '3.8'
+
+# Cozen Harness - Docker Compose Configuration
+# Usage:
+#   Development: docker-compose -f docker-compose.yml -f docker-compose.dev.yml up
+#   Production:   docker-compose -f docker-compose.yml -f docker-compose.prod.yml up
+
+services:
+  # ============================================================================
+  # PostgreSQL Database
+  # ============================================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: cozen-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cozen}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cozen}
+      POSTGRES_DB: ${POSTGRES_DB:-cozen}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - cozen-postgres-data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cozen} -d ${POSTGRES_DB:-cozen}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cozen-network
+    restart: unless-stopped
+
+  # ============================================================================
+  # Cozen Harness Application
+  # ============================================================================
+  cozen:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Build-time arguments
+        - BUILD_NUMBER=${BUILD_NUMBER:-latest}
+        - GIT_COMMIT=${GIT_COMMIT:-unknown}
+    container_name: cozen-harness
+    environment:
+      # Database configuration
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=${POSTGRES_DB:-cozen}
+      - DATABASE_USER=${POSTGRES_USER:-cozen}
+      - DATABASE_PASSWORD=${POSTGRES_PASSWORD:-cozen}
+      
+      # Server configuration
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=${SERVER_PORT:-8080}
+      - PROXY_PORT=${PROXY_PORT:-8081}
+      
+      # Authentication configuration
+      - JWT_SECRET=${JWT_SECRET:-cozen-default-secret-change-me}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - REFRESH_EXPIRATION=${REFRESH_EXPIRATION:-168h}
+      
+      # Logging configuration
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-json}
+      
+      # Plugin configuration
+      - PLUGIN_DIR=/app/plugins
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+      - "${PROXY_PORT:-8081}:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # Mount certificates for HTTPS
+      - ./certs:/app/certs:ro
+      # Mount plugins directory for custom plugins
+      - ./plugins:/app/plugins:ro
+      # Mount configuration (optional)
+      - ./config.yaml:/app/config.yaml:ro
+      # Mount data directory for persistent storage
+      - cozen-data:/app/data
+    networks:
+      - cozen-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    
+    # Resource limits (adjust as needed)
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+# ============================================================================
+# Networks
+# ============================================================================
+networks:
+  cozen-network:
+    driver: bridge
+
+# ============================================================================
+# Volumes
+# ============================================================================
+volumes:
+  cozen-postgres-data:
+    driver: local
+  cozen-data:
+    driver: local

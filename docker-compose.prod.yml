@@ -1,0 +1,96 @@
+version: '3.8'
+
+# Production overrides for Cozen Harness
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    # Production PostgreSQL configuration
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-cozen}
+    volumes:
+      - cozen-postgres-data:/var/lib/postgresql/data
+    # Enable SSL for PostgreSQL in production
+    command: postgres -c 'ssl=on' -c 'ssl_cert_file=/certs/server.crt' -c 'ssl_key_file=/certs/server.key'
+    volumes:
+      - ./certs/postgres:/certs:ro
+    # Use named volume for production data
+    restart: always
+    # Enable backups (optional)
+    # Uncomment to enable daily backups at 2am
+    # environment:
+    #   PGPASSWORD: ${POSTGRES_PASSWORD}
+    #   BACKUP_SCHEDULE: "0 2 * * *"
+
+  cozen:
+    # Production Cozen configuration
+    environment:
+      # Production database configuration
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=${POSTGRES_DB:-cozen}
+      - DATABASE_USER=${POSTGRES_USER}
+      - DATABASE_PASSWORD=${POSTGRES_PASSWORD}
+      
+      # Production authentication
+      - JWT_SECRET=${JWT_SECRET}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - REFRESH_EXPIRATION=${REFRESH_EXPIRATION:-168h}
+      
+      # Production logging (JSON format for log aggregation)
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=json
+      
+      # Production mode
+      - ENVIRONMENT=production
+    
+    # Use production image tag
+    image: cozen-harness:${TAG:-latest}
+    
+    # Resource limits for production
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 1G
+      replicas: 1
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+        window: 120s
+    
+    # Enable HTTPS in production
+    environment:
+      - PROXY_ENABLE_HTTPS=true
+      - PROXY_CERT_PATH=/app/certs/proxy.crt
+      - PROXY_KEY_PATH=/app/certs/proxy.key
+    
+    # Mount production certificates
+    volumes:
+      - ./certs:/app/certs:ro
+      - ./plugins:/app/plugins:ro
+    
+    # Expose only HTTPS port in production
+    ports:
+      - "443:8081"  # HTTPS on 443
+      - "8080:8080" # HTTP for redirects
+    
+    restart: always
+
+# Production volumes configuration
+volumes:
+  cozen-postgres-data:
+    driver: local
+    driver_opts:
+      type: none
+      device: /var/lib/docker/volumes/cozen-postgres-data
+      o: bind

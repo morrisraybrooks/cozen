@@ -1,0 +1,643 @@
+// Package planner implements the Planner Agent for Cozen
+// The Planner Agent reads the knowledge graph and breaks goals into prioritized intents
+package planner
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sirupsen/logrus"
+
+	"github.com/morrisraybrooks/cozen/internal/agent/core"
+)
+
+// Agent implements the Planner Agent for Cozen
+type Agent struct {
+	*core.BaseAgent
+	config *Config
+	mu     sync.RWMutex
+	// Track active goals and intents
+	activeGoals   map[string]*core.Goal    // goal ID -> goal
+	activeIntents map[string]*core.Intent // intent ID -> intent
+	assignedIntents map[string]string     // intent ID -> worker ID
+	// Cycle tracking
+	cycleInterval time.Duration
+	lastCycleTime time.Time
+	cycleCount    int64
+}
+
+// Config holds configuration for the Planner Agent
+type Config struct {
+	// MaxIntentsPerCycle limits the number of intents created per cycle
+	MaxIntentsPerCycle int
+	// MaxActiveIntents limits total concurrent intents
+	MaxActiveIntents int
+	// CycleInterval is time between planning cycles
+	CycleInterval time.Duration
+	// MaxRetries for failed intents
+	MaxRetries int
+	// LLM configuration for intent generation
+	LLMConfig LLMConfig
+}
+
+// LLMConfig holds LLM-specific configuration
+type LLMConfig struct {
+	Enabled        bool
+	Model          string
+	Provider       string
+	MaxTokens      int
+	Temperature    float64
+	PromptTemplate string
+}
+
+// NewAgent creates a new Planner Agent
+func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
+	if config == nil {
+		config = &Config{
+			MaxIntentsPerCycle: 4,
+			MaxActiveIntents:    20,
+			CycleInterval:      10 * time.Second,
+			MaxRetries:          3,
+		}
+	}
+
+	agent := &Agent{
+		BaseAgent: core.NewBaseAgent(core.AgentTypePlanner, graphClient, llmClient, map[string]interface{}{
+			"max_intents_per_cycle": config.MaxIntentsPerCycle,
+			"max_active_intents":    config.MaxActiveIntents,
+			"cycle_interval":       config.CycleInterval,
+			"max_retries":           config.MaxRetries,
+		}),
+		config:        config,
+		activeGoals:   make(map[string]*core.Goal),
+		activeIntents: make(map[string]*core.Intent),
+		assignedIntents: make(map[string]string),
+		cycleInterval: config.CycleInterval,
+		lastCycleTime: time.Now(),
+		cycleCount:    0,
+	}
+
+	return agent
+}
+
+// Start starts the Planner Agent's main processing loop
+func (a *Agent) Start(ctx context.Context) error {
+	a.SetStatus(core.AgentStatusRunning)
+	a.Logger.Info("Planner Agent started")
+
+	// Start the planning cycle
+	go a.runCycle(ctx)
+
+	// Call parent Start to handle message processing
+	return a.BaseAgent.Start(ctx)
+}
+
+// runCycle runs the planning cycle at regular intervals
+func (a *Agent) runCycle(ctx context.Context) {
+	ticker := time.NewTicker(a.cycleInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			a.Logger.WithField("cycle", a.cycleCount).Debug("Running planning cycle")
+			if err := a.plan(ctx); err != nil {
+				a.Logger.WithError(err).Error("Planning cycle failed")
+			}
+			a.cycleCount++
+			a.lastCycleTime = time.Now()
+		case <-ctx.Done():
+			a.Logger.Info("Planner Agent cycle stopped")
+			return
+		}
+	}
+}
+
+// plan executes one planning cycle
+func (a *Agent) plan(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	// Step 1: Load all pending goals from the graph
+	goals, err := a.LoadPendingGoals(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to load pending goals: %w", err)
+	}
+
+	// Step 2: For each goal, check if it needs new intents
+	for _, goal := range goals {
+		// Skip if goal is already being tracked
+		if _, exists := a.activeGoals[goal.ID]; exists {
+			continue
+		}
+
+		// Add goal to active tracking
+		a.activeGoals[goal.ID] = goal
+
+		// Check if goal is complete
+		if a.isGoalComplete(ctx, goal) {
+			continue
+		}
+
+		// Create intents for this goal
+		intents, err := a.CreateIntentsForGoal(ctx, goal)
+		if err != nil {
+			a.Logger.WithError(err).WithField("goal_id", goal.ID).Warn("Failed to create intents")
+			continue
+		}
+
+		// Store intents
+		for _, intent := range intents {
+			a.activeIntents[intent.ID] = intent
+			a.Logger.WithFields(logrus.Fields{
+				"goal_id":   goal.ID,
+				"intent_id": intent.ID,
+				"title":     intent.Title,
+			}).Debug("Created intent")
+		}
+
+		// Notify workers that new intents are available
+		a.notifyWorkers(ctx, intents)
+	}
+
+	// Step 3: Check for completed intents and update goal status
+	a.checkCompletedIntents(ctx)
+
+	// Step 4: Clean up completed intents
+	a.cleanupCompletedIntents()
+
+	return nil
+}
+
+// OnMessage handles incoming messages for the Planner Agent
+func (a *Agent) OnMessage(ctx context.Context, msg core.Message) error {
+	a.Logger.WithFields(logrus.Fields{
+		"message_type": msg.Type,
+		"from":         msg.From,
+	}).Debug("Planner Agent received message")
+
+	switch msg.Type {
+	case string(core.MessageTypeIntentCreated):
+		return a.handleIntentCreated(ctx, msg)
+	case string(core.MessageTypeIntentCompleted):
+		return a.handleIntentCompleted(ctx, msg)
+	case string(core.MessageTypeIntentFailed):
+		return a.handleIntentFailed(ctx, msg)
+	case string(core.MessageTypeGoalCompleted):
+		return a.handleGoalUpdate(ctx, msg)
+	default:
+		a.Logger.WithField("message_type", msg.Type).Debug("Ignoring unknown message type")
+		return nil
+	}
+}
+
+// handleIntentCreated handles notification that an intent was created
+func (a *Agent) handleIntentCreated(ctx context.Context, msg core.Message) error {
+	if intent, ok := msg.Payload.(*core.Intent); ok {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.activeIntents[intent.ID] = intent
+		a.Logger.WithField("intent_id", intent.ID).Debug("Intent created")
+		return nil
+	}
+	return fmt.Errorf("invalid intent in message")
+}
+
+// handleIntentCompleted handles notification that an intent was completed
+func (a *Agent) handleIntentCompleted(ctx context.Context, msg core.Message) error {
+	if intent, ok := msg.Payload.(*core.Intent); ok {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		
+		if _, exists := a.activeIntents[intent.ID]; exists {
+			intent.Status = string(core.IntentStatusCompleted)
+			a.activeIntents[intent.ID] = intent
+			delete(a.assignedIntents, intent.ID)
+			a.Logger.WithField("intent_id", intent.ID).Info("Intent completed")
+			
+			// Check if this completes any goals
+			a.checkGoalCompletion(ctx, intent.GoalID)
+		}
+		
+		return nil
+	}
+	return fmt.Errorf("invalid intent in message")
+}
+
+// handleIntentFailed handles notification that an intent failed
+func (a *Agent) handleIntentFailed(ctx context.Context, msg core.Message) error {
+	if intent, ok := msg.Payload.(*core.Intent); ok {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		
+		if existing, exists := a.activeIntents[intent.ID]; exists {
+			existing.Status = string(core.IntentStatusFailed)
+			
+			// Initialize parameters if needed
+			if existing.Parameters == nil {
+				existing.Parameters = make(map[string]interface{})
+			}
+			
+			// Get current retry count
+			retryCount := getRetryCount(existing.Parameters)
+			
+			if retryCount < a.config.MaxRetries {
+				// Increment retry count
+				existing.Parameters["retry_count"] = retryCount + 1
+				existing.Status = string(core.IntentStatusPending)
+				a.Logger.WithFields(logrus.Fields{
+					"intent_id":  intent.ID,
+					"retry_count": retryCount + 1,
+				}).Info("Retrying intent")
+			} else {
+				a.Logger.WithField("intent_id", intent.ID).Warn("Intent failed permanently")
+			}
+			a.activeIntents[intent.ID] = existing
+			delete(a.assignedIntents, intent.ID)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid intent in message")
+}
+
+// handleGoalUpdate handles updates to goals
+func (a *Agent) handleGoalUpdate(ctx context.Context, msg core.Message) error {
+	if payload, ok := msg.Payload.(map[string]interface{}); ok {
+		if goalID, ok := payload["goal_id"].(string); ok {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if goal, exists := a.activeGoals[goalID]; exists {
+				if status, ok := payload["status"].(string); ok {
+					goal.Status = status
+					a.activeGoals[goalID] = goal
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// LoadPendingGoals loads all goals with pending or in-progress status
+func (a *Agent) LoadPendingGoals(ctx context.Context) ([]*core.Goal, error) {
+	// Query nodes of type "goal" with status pending or in_progress
+	filters := map[string]interface{}{
+		"type": "goal",
+	}
+	
+	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query goals: %w", err)
+	}
+
+	var goals []*core.Goal
+	for _, node := range nodes {
+		goal := &core.Goal{
+			ID:          node.ID,
+			Title:       extractString(node.Data, "title"),
+			Description: extractString(node.Data, "description"),
+			Status:      extractString(node.Data, "status"),
+			CreatedAt:   node.CreatedAt,
+			UpdatedAt:   node.UpdatedAt,
+		}
+		
+		// Extract scope boundaries from data or metadata
+		if scope, ok := node.Data["scope_boundaries"].(map[string]interface{}); ok {
+			goal.ScopeBoundaries = scope
+		}
+		if rules, ok := node.Data["rules"].(map[string]interface{}); ok {
+			goal.Rules = rules
+		}
+		if operatorID, ok := node.Data["operator_id"].(string); ok {
+			goal.OperatorID = operatorID
+		}
+
+		// Only include non-completed goals
+		if goal.Status != "completed" && goal.Status != "failed" {
+			goals = append(goals, goal)
+		}
+	}
+
+	return goals, nil
+}
+
+// isGoalComplete checks if a goal has all its intents completed
+func (a *Agent) isGoalComplete(ctx context.Context, goal *core.Goal) bool {
+	// Check if goal status is already completed
+	if goal.Status == "completed" || goal.Status == "failed" {
+		return true
+	}
+
+	// Query intents for this goal
+	filters := map[string]interface{}{
+		"type":   "intent",
+		"goal_id": goal.ID,
+	}
+	
+	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
+	if err != nil {
+		a.Logger.WithError(err).WithField("goal_id", goal.ID).Warn("Failed to check goal completion")
+		return false
+	}
+
+	// If there are no intents, the goal is not complete
+	if len(nodes) == 0 {
+		return false
+	}
+
+	// Check if any intent is not completed
+	for _, node := range nodes {
+		intent := &core.Intent{
+			ID:     node.ID,
+			Status: extractString(node.Data, "status"),
+		}
+		if intent.Status != "completed" && intent.Status != "skipped" {
+			return false
+		}
+	}
+
+	return true
+}
+
+// CreateIntentsForGoal creates intents from a goal
+func (a *Agent) CreateIntentsForGoal(ctx context.Context, goal *core.Goal) ([]*core.Intent, error) {
+	// Check if we've reached the intent limit
+	a.mu.Lock()
+	if len(a.activeIntents) >= a.config.MaxActiveIntents {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("max active intents reached")
+	}
+	a.mu.Unlock()
+
+	// Use rule-based intent creation
+	return a.createIntentsRuleBased(ctx, goal)
+}
+
+// createIntentsRuleBased creates intents using predefined rules
+func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]*core.Intent, error) {
+	var intents []*core.Intent
+
+	// Extract target type from scope
+	targetType := extractString(goal.ScopeBoundaries, "target_type")
+	target := extractString(goal.ScopeBoundaries, "target")
+	
+	// Create intents based on goal title and target type
+	titleLower := strings.ToLower(goal.Title)
+	
+	// Rule 1: Vulnerability scan
+	if strings.Contains(titleLower, "scan") || strings.Contains(titleLower, "vulnerability") {
+		intent := createIntent(goal.ID, "Vulnerability Scan", 
+			fmt.Sprintf("Perform vulnerability scan on %s", target), 1, target, targetType)
+		intents = append(intents, intent)
+	}
+
+	// Rule 2: Network enumeration
+	if strings.Contains(titleLower, "enumerat") || strings.Contains(titleLower, "discover") {
+		intent := createIntent(goal.ID, "Network Enumeration",
+			fmt.Sprintf("Enumerate network services on %s", target), 1, target, targetType)
+		intents = append(intents, intent)
+	}
+
+	// Rule 3: Service enumeration
+	if strings.Contains(titleLower, "service") || strings.Contains(titleLower, "port") {
+		intent := createIntent(goal.ID, "Service Enumeration",
+			fmt.Sprintf("Enumerate services and ports on %s", target), 2, target, targetType)
+		intents = append(intents, intent)
+	}
+
+	// Rule 4: Web application testing
+	if strings.Contains(titleLower, "web") || strings.Contains(titleLower, "application") || targetType == "url" {
+		intent := createIntent(goal.ID, "Web Application Testing",
+			fmt.Sprintf("Test web application at %s", target), 2, target, targetType)
+		intents = append(intents, intent)
+	}
+
+	// Rule 5: Default intent if no specific rules matched
+	if len(intents) == 0 {
+		intent := createIntent(goal.ID, "General Assessment",
+			fmt.Sprintf("Perform general security assessment on %s", target), 1, target, targetType)
+		intents = append(intents, intent)
+	}
+
+	// Sort intents by priority
+	sort.Slice(intents, func(i, j int) bool {
+		return intents[i].Priority < intents[j].Priority
+	})
+
+	// Add retry count to parameters for tracking
+	for _, intent := range intents {
+		if intent.Parameters == nil {
+			intent.Parameters = make(map[string]interface{})
+		}
+		intent.Parameters["retry_count"] = 0
+	}
+
+	// Limit to max intents per cycle
+	if len(intents) > a.config.MaxIntentsPerCycle {
+		intents = intents[:a.config.MaxIntentsPerCycle]
+	}
+
+	// Store intents in the graph
+	for _, intent := range intents {
+		intentNode := &core.Node{
+			ID:   intent.ID,
+			Type: string(core.NodeTypeIntent),
+			Data: map[string]interface{}{
+				"goal_id":      intent.GoalID,
+				"title":        intent.Title,
+				"description":  intent.Description,
+				"priority":     intent.Priority,
+				"status":       intent.Status,
+				"parameters":   intent.Parameters,
+				"created_at":   intent.CreatedAt.Format(time.RFC3339),
+				"updated_at":   intent.UpdatedAt.Format(time.RFC3339),
+			},
+		}
+		if err := a.storeIntent(ctx, intentNode); err != nil {
+			a.Logger.WithError(err).WithField("intent_id", intent.ID).Warn("Failed to store intent")
+		}
+	}
+
+	return intents, nil
+}
+
+// createIntent creates a new intent with common fields
+func createIntent(goalID, title, description string, priority int, target, targetType string) *core.Intent {
+	return &core.Intent{
+		ID:          uuid.New().String(),
+		GoalID:      goalID,
+		Title:       title,
+		Description: description,
+		Priority:    priority,
+		Status:      string(core.IntentStatusPending),
+		Parameters: map[string]interface{}{
+			"type":        strings.ToLower(strings.ReplaceAll(title, " ", "_")),
+			"target":      target,
+			"target_type": targetType,
+		},
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+}
+
+// storeIntent stores an intent in the knowledge graph
+func (a *Agent) storeIntent(ctx context.Context, node *core.Node) error {
+	// Create node for intent
+	_, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), node.Data)
+	if err != nil {
+		return fmt.Errorf("failed to create intent node: %w", err)
+	}
+
+	// Create edge from goal to intent
+	goalNode, err := a.GraphClient.GetNode(ctx, node.Data["goal_id"].(string))
+	if err != nil {
+		return fmt.Errorf("failed to get goal node: %w", err)
+	}
+	if goalNode == nil {
+		return fmt.Errorf("goal node not found")
+	}
+
+	_, err = a.GraphClient.CreateEdge(ctx, goalNode.ID, node.ID, string(core.EdgeTypeContains), map[string]interface{}{
+		"relationship": "goal_to_intent",
+	})
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to create edge from goal to intent")
+		// Don't return error, intent was still created
+	}
+
+	return nil
+}
+
+// notifyWorkers notifies worker agents that new intents are available
+func (a *Agent) notifyWorkers(ctx context.Context, intents []*core.Intent) {
+	// Send message to all worker agents
+	msg := core.Message{
+		ID:        uuid.New().String(),
+		From:      a.GetType(),
+		To:        core.AgentTypeWorker,
+		Type:      string(core.MessageTypeIntentCreated),
+		Payload:   intents,
+		Timestamp: time.Now(),
+	}
+	
+	if err := a.SendMessage(msg); err != nil {
+		a.Logger.WithError(err).Warn("Failed to notify workers")
+	}
+}
+
+// checkCompletedIntents checks for completed intents and updates goal status
+func (a *Agent) checkCompletedIntents(ctx context.Context) {
+	for _, intent := range a.activeIntents {
+		if intent.Status == string(core.IntentStatusCompleted) {
+			// Notify chat
+			a.notifyChat(ctx, intent, "completed")
+			
+			// Check if this completes the goal
+			a.checkGoalCompletion(ctx, intent.GoalID)
+		}
+	}
+}
+
+// checkGoalCompletion checks if a goal is complete and updates its status
+func (a *Agent) checkGoalCompletion(ctx context.Context, goalID string) {
+	if goal, exists := a.activeGoals[goalID]; exists {
+		if a.isGoalComplete(ctx, goal) {
+			goal.Status = "completed"
+			a.activeGoals[goalID] = goal
+			
+			// Update goal in graph
+			a.updateGoalStatus(ctx, goal)
+			
+			// Notify chat
+			a.notifyChat(ctx, goal, "goal_completed")
+			
+			a.Logger.WithField("goal_id", goalID).Info("Goal completed")
+		}
+	}
+}
+
+// updateGoalStatus updates a goal's status in the knowledge graph
+func (a *Agent) updateGoalStatus(ctx context.Context, goal *core.Goal) error {
+	// Get existing node
+	node, err := a.GraphClient.GetNode(ctx, goal.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get goal node: %w", err)
+	}
+	if node == nil {
+		return fmt.Errorf("goal node not found")
+	}
+
+	// Update status
+	node.Data["status"] = goal.Status
+	node.Data["updated_at"] = goal.UpdatedAt.Format(time.RFC3339)
+
+	// Update node
+	_, err = a.GraphClient.UpdateNode(ctx, goal.ID, node.Data)
+	if err != nil {
+		return fmt.Errorf("failed to update goal node: %w", err)
+	}
+
+	return nil
+}
+
+// cleanupCompletedIntents removes completed intents from tracking
+func (a *Agent) cleanupCompletedIntents() {
+	var toRemove []string
+	for _, intent := range a.activeIntents {
+		if intent.Status == string(core.IntentStatusCompleted) ||
+			intent.Status == string(core.IntentStatusFailed) {
+			toRemove = append(toRemove, intent.ID)
+			delete(a.assignedIntents, intent.ID)
+		}
+	}
+	
+	for _, intentID := range toRemove {
+		delete(a.activeIntents, intentID)
+	}
+	
+	if len(toRemove) > 0 {
+		a.Logger.WithField("count", len(toRemove)).Debug("Cleaned up completed intents")
+	}
+}
+
+// notifyChat sends a notification to the chat agent
+func (a *Agent) notifyChat(ctx context.Context, obj interface{}, status string) {
+	msg := core.Message{
+		ID:        uuid.New().String(),
+		From:      a.GetType(),
+		To:        core.AgentTypeChat,
+		Type:      status,
+		Payload:   map[string]interface{}{"data": obj, "status": status},
+		Timestamp: time.Now(),
+	}
+	
+	if err := a.SendMessage(msg); err != nil {
+		a.Logger.WithError(err).Warn("Failed to notify chat")
+	}
+}
+
+// getRetryCount extracts retry count from intent parameters
+func getRetryCount(params map[string]interface{}) int {
+	if params == nil {
+		return 0
+	}
+	if v, ok := params["retry_count"].(int); ok {
+		return v
+	}
+	if v, ok := params["retry_count"].(float64); ok {
+		return int(v)
+	}
+	return 0
+}
+
+// extractString extracts a string value from a map
+func extractString(m map[string]interface{}, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}

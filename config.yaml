@@ -1,0 +1,46 @@
+# Cozen Harness Configuration
+
+server:
+  host: localhost
+  port: 8080
+  
+database:
+  host: localhost
+  port: 5432
+  database: cozen
+  user: cozen
+  password: cozen
+  sslmode: disable
+
+proxy:
+  host: localhost
+  port: 8081
+  cert_path: certs/proxy.crt
+  key_path: certs/proxy.key
+  enable_https: true
+
+agents:
+  worker_count: 3
+  max_intents_per_cycle: 4
+  cycle_interval_seconds: 10
+  
+  tool_timeouts:
+    default: 30
+    nmap: 120
+    metasploit: 300
+    
+  llm_endpoints:
+    openai: https://api.openai.com/v1
+    anthropic: https://api.anthropic.com/v1
+    deepseek: https://api.deepseek.com/v1
+  
+  llm_api_keys:
+    # These should be set via environment variables or secrets management
+    openai: ""
+    anthropic: ""
+    deepseek: ""
+
+logging:
+  level: info
+  format: text
+  output: stdout

@@ -1,0 +1,62 @@
+# Git
+.git
+.gitignore
+
+# Go
+bin/
+pkg/
+vendor/
+*.mod
+*.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Build artifacts
+*.exe
+*.dll
+*.so
+*.a
+
+# Test output
+coverage.out
+coverage.html
+
+# Docker
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# Certificates (mount as volumes instead)
+certs/
+
+# Next.js (built separately)
+web/
+node_modules/
+
+# Helm
+k8s/helm/
+
+# Documentation
+*.md
+*.txt
+
+# Backup files
+*.bak
+*.backup
+
+# Temporary files
+tmp/
+temp/
+*.tmp

@@ -1,0 +1,58 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cozen-config
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: config
+data:
+  # Cozen configuration file
+  config.yaml: |
+    server:
+      host: 0.0.0.0
+      port: 8080
+    
+    database:
+      host: cozen-postgres
+      port: 5432
+      database: cozen
+      user: cozen
+      password: ""
+      sslmode: disable
+    
+    proxy:
+      host: 0.0.0.0
+      port: 8081
+      enable_https: false
+      cert_path: /certs/proxy.crt
+      key_path: /certs/proxy.key
+    
+    agents:
+      worker_count: 3
+      max_intents_per_cycle: 4
+      cycle_interval_seconds: 10
+      
+      tool_timeouts:
+        default: 30
+        nmap: 120
+        metasploit: 300
+    
+    logging:
+      level: info
+      format: json
+      output: stdout
+    
+    # Plugin configuration
+    plugin:
+      directories:
+        - /app/plugins
+      enabled: true
+      
+    # Authentication configuration
+    auth:
+      jwt_secret: ""
+      token_expiration: 24h
+      refresh_expiration: 168h
+      enable_api_keys: true
+      enable_jwt: true

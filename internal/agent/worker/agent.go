@@ -1,0 +1,643 @@
+// Package worker implements the Worker Agent for Cozen
+// The Worker Agent executes security tools in isolated environments
+package worker
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sirupsen/logrus"
+
+	"github.com/morrisraybrooks/cozen/internal/agent/core"
+)
+
+// Agent implements the Worker Agent for Cozen
+type Agent struct {
+	*core.BaseAgent
+	config   *Config
+	workerID int
+	mu       sync.RWMutex
+	// Current task tracking
+	currentIntent *core.Intent
+	currentTask   *core.Task
+	isBusy        bool
+}
+
+// Config holds configuration for the Worker Agent
+type Config struct {
+	// WorkerID for this worker (0-indexed)
+	WorkerID int
+	// ToolTimeouts for different tool types
+	ToolTimeouts map[string]time.Duration
+	// Working directory for tool execution
+	WorkDir string
+	// Shell to use for command execution
+	Shell string
+	// LLM configuration for tool selection assistance
+	LLMConfig LLMConfig
+}
+
+// LLMConfig holds LLM-specific configuration
+type LLMConfig struct {
+	Enabled        bool
+	Model          string
+	Provider       string
+	MaxTokens      int
+	Temperature    float64
+	PromptTemplate string
+}
+
+// NewAgent creates a new Worker Agent
+func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
+	if config == nil {
+		config = &Config{
+			WorkerID:     0,
+			ToolTimeouts: map[string]time.Duration{"default": 30 * time.Second},
+			WorkDir:      "/tmp/cozen-worker",
+			Shell:        "/bin/bash",
+		}
+	}
+
+	agent := &Agent{
+		BaseAgent: core.NewBaseAgent(core.AgentTypeWorker, graphClient, llmClient, map[string]interface{}{
+			"worker_id":     config.WorkerID,
+			"work_dir":       config.WorkDir,
+			"tool_timeouts":  config.ToolTimeouts,
+		}),
+		config:   config,
+		workerID: config.WorkerID,
+		isBusy:    false,
+	}
+
+	// Ensure work directory exists
+	if err := os.MkdirAll(config.WorkDir, 0755); err != nil {
+		logrus.WithError(err).Warn("Failed to create work directory")
+	}
+
+	return agent
+}
+
+// Start starts the Worker Agent's main processing loop
+func (a *Agent) Start(ctx context.Context) error {
+	a.SetStatus(core.AgentStatusRunning)
+	a.Logger.WithField("worker_id", a.workerID).Info("Worker Agent started")
+
+	// Listen for intent messages
+	go a.processIntents(ctx)
+
+	// Call parent Start to handle other messages
+	return a.BaseAgent.Start(ctx)
+}
+
+// processIntents listens for and processes intents
+func (a *Agent) processIntents(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			a.Logger.WithField("worker_id", a.workerID).Info("Worker Agent stopped")
+			return
+		default:
+			// Check if we're busy
+			a.mu.RLock()
+			busy := a.isBusy
+			a.mu.RUnlock()
+
+			if !busy {
+				// Try to claim an intent
+				intent, err := a.ClaimIntent(ctx)
+				if err != nil {
+					a.Logger.WithError(err).Debug("Failed to claim intent")
+					// Wait a bit before retrying
+					time.Sleep(1 * time.Second)
+					continue
+				}
+
+				if intent != nil {
+					// Process the intent
+					if err := a.processIntent(ctx, intent); err != nil {
+						a.Logger.WithError(err).WithField("intent_id", intent.ID).Error("Failed to process intent")
+						// Notify planner of failure
+						a.notifyPlanner(ctx, intent, core.MessageTypeIntentFailed)
+					}
+					
+					// Mark as not busy
+					a.mu.Lock()
+					a.currentIntent = nil
+					a.currentTask = nil
+					a.isBusy = false
+					a.mu.Unlock()
+				}
+			} else {
+				// Busy, wait for completion
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+}
+
+// ClaimIntent tries to claim an available intent
+func (a *Agent) ClaimIntent(ctx context.Context) (*core.Intent, error) {
+	// Query for pending intents
+	filters := map[string]interface{}{
+		"type":    "intent",
+		"status":  string(core.IntentStatusPending),
+		"assigned_worker": nil,
+	}
+	
+	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 10, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query intents: %w", err)
+	}
+
+	if len(nodes) == 0 {
+		return nil, nil // No available intents
+	}
+
+	// Claim the first intent
+	intentNode := nodes[0]
+	intent := &core.Intent{
+		ID:           intentNode.ID,
+		GoalID:       extractString(intentNode.Data, "goal_id"),
+		Title:        extractString(intentNode.Data, "title"),
+		Description:  extractString(intentNode.Data, "description"),
+		Priority:     extractInt(intentNode.Data, "priority"),
+		Status:       string(core.IntentStatusAssigned),
+		Parameters:   extractMap(intentNode.Data, "parameters"),
+		CreatedAt:    intentNode.CreatedAt,
+		UpdatedAt:    time.Now(),
+		AssignedWorker: fmt.Sprintf("worker-%d", a.workerID),
+	}
+
+	// Update intent to assign to this worker
+	intentNode.Data["status"] = string(core.IntentStatusAssigned)
+	intentNode.Data["assigned_worker"] = intent.AssignedWorker
+	intentNode.Data["updated_at"] = intent.UpdatedAt.Format(time.RFC3339)
+
+	_, err = a.GraphClient.UpdateNode(ctx, intentNode.ID, intentNode.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to update intent: %w", err)
+	}
+
+	// Mark as busy
+	a.mu.Lock()
+	a.currentIntent = intent
+	a.isBusy = true
+	a.mu.Unlock()
+
+	a.Logger.WithFields(logrus.Fields{
+		"worker_id": a.workerID,
+		"intent_id": intent.ID,
+		"title":     intent.Title,
+	}).Info("Claimed intent")
+
+	return intent, nil
+}
+
+// processIntent processes a claimed intent
+func (a *Agent) processIntent(ctx context.Context, intent *core.Intent) error {
+	a.Logger.WithFields(logrus.Fields{
+		"worker_id": a.workerID,
+		"intent_id": intent.ID,
+	}).Info("Processing intent")
+
+	// Create task from intent
+	task, err := a.createTaskFromIntent(intent)
+	if err != nil {
+		return fmt.Errorf("failed to create task: %w", err)
+	}
+
+	// Store task
+	if err := a.storeTask(ctx, task); err != nil {
+		return fmt.Errorf("failed to store task: %w", err)
+	}
+
+	// Update intent status
+	if err := a.updateIntentStatus(ctx, intent, core.IntentStatusInProgress); err != nil {
+		return fmt.Errorf("failed to update intent status: %w", err)
+	}
+
+	// Execute the task
+	result, err := a.executeTask(ctx, task)
+	if err != nil {
+		// Update intent status to failed
+		if updateErr := a.updateIntentStatus(ctx, intent, core.IntentStatusFailed); updateErr != nil {
+			a.Logger.WithError(updateErr).Warn("Failed to update intent status on failure")
+		}
+		return fmt.Errorf("task execution failed: %w", err)
+	}
+
+	// Update intent status to completed
+	if err := a.updateIntentStatus(ctx, intent, core.IntentStatusCompleted); err != nil {
+		return fmt.Errorf("failed to update intent status: %w", err)
+	}
+
+	// Update task with result
+	if err := a.updateTaskResult(ctx, task, result); err != nil {
+		return fmt.Errorf("failed to update task result: %w", err)
+	}
+
+	// Notify planner of completion
+	a.notifyPlanner(ctx, intent, core.MessageTypeIntentCompleted)
+
+	return nil
+}
+
+// createTaskFromIntent creates a task from an intent
+func (a *Agent) createTaskFromIntent(intent *core.Intent) (*core.Task, error) {
+	// Determine tool and command based on intent type
+	intentType := extractString(intent.Parameters, "type")
+	target := extractString(intent.Parameters, "target")
+	targetType := extractString(intent.Parameters, "target_type")
+
+	// Map intent type to tool and command
+	tool, command, err := a.mapIntentToCommand(intentType, target, targetType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to map intent to command: %w", err)
+	}
+
+	// Create task
+	task := &core.Task{
+		ID:        uuid.New().String(),
+		IntentID:  intent.ID,
+		AgentID:   fmt.Sprintf("worker-%d", a.workerID),
+		Type:      intentType,
+		Priority:  intent.Priority,
+		Status:    string(core.TaskStatusInProgress),
+		Payload: map[string]interface{}{
+			"tool":    tool,
+			"command": command,
+			"target":  target,
+			"type":    targetType,
+			"intent_parameters": intent.Parameters,
+		},
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+
+	return task, nil
+}
+
+// mapIntentToCommand maps an intent type to a tool and command
+func (a *Agent) mapIntentToCommand(intentType, target, targetType string) (string, string, error) {
+	// Simple mapping for now - will be enhanced with LLM
+	switch intentType {
+	case "vulnerability_scan":
+		return a.mapVulnerabilityScan(target, targetType)
+	case "network_enumeration":
+		return a.mapNetworkEnumeration(target, targetType)
+	case "service_enumeration":
+		return a.mapServiceEnumeration(target, targetType)
+	case "web_testing":
+		return a.mapWebTesting(target, targetType)
+	case "general_assessment":
+		return a.mapGeneralAssessment(target, targetType)
+	default:
+		return "", "", fmt.Errorf("unknown intent type: %s", intentType)
+	}
+}
+
+// mapVulnerabilityScan maps vulnerability scan intent to command
+func (a *Agent) mapVulnerabilityScan(target, targetType string) (string, string, error) {
+	if targetType == "ip" || targetType == "domain" {
+		return "nmap", fmt.Sprintf("nmap -sV -sC -p- --script vuln %s", target), nil
+	}
+	if targetType == "url" {
+		return "nikto", fmt.Sprintf("nikto -h %s", target), nil
+	}
+	return "", "", fmt.Errorf("unsupported target type for vulnerability scan: %s", targetType)
+}
+
+// mapNetworkEnumeration maps network enumeration intent to command
+func (a *Agent) mapNetworkEnumeration(target, targetType string) (string, string, error) {
+	if targetType == "ip" {
+		return "nmap", fmt.Sprintf("nmap -sS -sV -O %s", target), nil
+	}
+	if targetType == "domain" {
+		return "nmap", fmt.Sprintf("nmap -sS -sV -O %s", target), nil
+	}
+	return "", "", fmt.Errorf("unsupported target type for network enumeration: %s", targetType)
+}
+
+// mapServiceEnumeration maps service enumeration intent to command
+func (a *Agent) mapServiceEnumeration(target, targetType string) (string, string, error) {
+	if targetType == "ip" || targetType == "domain" {
+		return "nmap", fmt.Sprintf("nmap -sV -p- %s", target), nil
+	}
+	return "", "", fmt.Errorf("unsupported target type for service enumeration: %s", targetType)
+}
+
+// mapWebTesting maps web testing intent to command
+func (a *Agent) mapWebTesting(target, targetType string) (string, string, error) {
+	if targetType == "url" {
+		return "nikto", fmt.Sprintf("nikto -h %s", target), nil
+	}
+	if targetType == "ip" || targetType == "domain" {
+		return "nikto", fmt.Sprintf("nikto -h http://%s", target), nil
+	}
+	return "", "", fmt.Errorf("unsupported target type for web testing: %s", targetType)
+}
+
+// mapGeneralAssessment maps general assessment intent to command
+func (a *Agent) mapGeneralAssessment(target, targetType string) (string, string, error) {
+	if targetType == "ip" {
+		return "nmap", fmt.Sprintf("nmap -sS -sV -O -A %s", target), nil
+	}
+	if targetType == "domain" {
+		return "nmap", fmt.Sprintf("nmap -sS -sV -O -A %s", target), nil
+	}
+	if targetType == "url" {
+		return "nikto", fmt.Sprintf("nikto -h %s", target), nil
+	}
+	return "", "", fmt.Errorf("unsupported target type for general assessment: %s", targetType)
+}
+
+// executeTask executes a task in an isolated shell
+func (a *Agent) executeTask(ctx context.Context, task *core.Task) (*core.ToolResult, error) {
+	tool := extractString(task.Payload, "tool")
+	command := extractString(task.Payload, "command")
+
+	if tool == "" || command == "" {
+		return nil, fmt.Errorf("tool and command must be specified")
+	}
+
+	// Get timeout for this tool
+	timeout := a.config.ToolTimeouts["default"]
+	if t, ok := a.config.ToolTimeouts[tool]; ok {
+		timeout = t
+	}
+
+	// Create isolated working directory for this task
+	taskDir, err := a.createTaskDirectory(task.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create task directory: %w", err)
+	}
+	defer os.RemoveAll(taskDir)
+
+	// Create context with timeout
+	ctxWithTimeout, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Execute command
+	startTime := time.Now()
+	cmd := exec.CommandContext(ctxWithTimeout, a.config.Shell, "-c", command)
+	cmd.Dir = taskDir
+	cmd.Env = a.getIsolatedEnvironment()
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err = cmd.Run()
+	endTime := time.Now()
+
+	// Handle timeout
+	if ctx.Err() == context.DeadlineExceeded {
+		return &core.ToolResult{
+			ToolName:    tool,
+			Command:     command,
+			ExitCode:    -1,
+			Stdout:      stdout.String(),
+			Stderr:      stderr.String(),
+			Duration:    endTime.Sub(startTime),
+			StartedAt:   startTime,
+			CompletedAt: endTime,
+			Error:       "execution timed out",
+		}, nil
+	}
+
+	// Get exit code
+	var exitCode int
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+				exitCode = status.ExitStatus()
+			}
+		}
+	}
+
+	return &core.ToolResult{
+		ToolName:    tool,
+		Command:     command,
+		ExitCode:    exitCode,
+		Stdout:      stdout.String(),
+		Stderr:      stderr.String(),
+		Duration:    endTime.Sub(startTime),
+		StartedAt:   startTime,
+		CompletedAt: endTime,
+		Error:       errorToString(err),
+	}, nil
+}
+
+// createTaskDirectory creates an isolated directory for a task
+func (a *Agent) createTaskDirectory(taskID string) (string, error) {
+	taskDir := filepath.Join(a.config.WorkDir, fmt.Sprintf("task-%s", taskID))
+	if err := os.MkdirAll(taskDir, 0700); err != nil {
+		return "", fmt.Errorf("failed to create task directory: %w", err)
+	}
+	return taskDir, nil
+}
+
+// getIsolatedEnvironment returns an isolated environment for tool execution
+func (a *Agent) getIsolatedEnvironment() []string {
+	// Start with basic environment
+	env := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=/tmp/cozen-home",
+		"SHELL=/bin/bash",
+		"USER=cozen",
+		"LC_ALL=C",
+		"LANG=C",
+	}
+
+	// Add current environment variables that are safe
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "PATH=") || strings.HasPrefix(e, "HOME=") {
+			continue // Skip these, we set them explicitly
+		}
+		// Add safe environment variables
+		env = append(env, e)
+	}
+
+	return env
+}
+
+// storeTask stores a task in the knowledge graph
+func (a *Agent) storeTask(ctx context.Context, task *core.Task) error {
+	node := &core.Node{
+		ID:   task.ID,
+		Type: string(core.NodeTypeTask),
+		Data: map[string]interface{}{
+			"intent_id":  task.IntentID,
+			"agent_id":   task.AgentID,
+			"type":       task.Type,
+			"priority":   task.Priority,
+			"status":     task.Status,
+			"payload":    task.Payload,
+			"created_at": task.CreatedAt.Format(time.RFC3339),
+			"updated_at": task.UpdatedAt.Format(time.RFC3339),
+		},
+	}
+
+	_, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeTask), node.Data)
+	if err != nil {
+		return fmt.Errorf("failed to create task node: %w", err)
+	}
+
+	// Create edge from intent to task
+	intentNode, err := a.GraphClient.GetNode(ctx, task.IntentID)
+	if err != nil {
+		return fmt.Errorf("failed to get intent node: %w", err)
+	}
+	if intentNode == nil {
+		return fmt.Errorf("intent node not found")
+	}
+
+	_, err = a.GraphClient.CreateEdge(ctx, intentNode.ID, task.ID, string(core.EdgeTypeContains), map[string]interface{}{
+		"relationship": "intent_to_task",
+	})
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to create edge from intent to task")
+		// Don't return error, task was still created
+	}
+
+	return nil
+}
+
+// updateIntentStatus updates an intent's status
+func (a *Agent) updateIntentStatus(ctx context.Context, intent *core.Intent, status core.IntentStatus) error {
+	node, err := a.GraphClient.GetNode(ctx, intent.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get intent node: %w", err)
+	}
+	if node == nil {
+		return fmt.Errorf("intent node not found")
+	}
+
+	node.Data["status"] = string(status)
+	node.Data["updated_at"] = time.Now().Format(time.RFC3339)
+
+	_, err = a.GraphClient.UpdateNode(ctx, intent.ID, node.Data)
+	if err != nil {
+		return fmt.Errorf("failed to update intent node: %w", err)
+	}
+
+	return nil
+}
+
+// updateTaskResult updates a task with its result
+func (a *Agent) updateTaskResult(ctx context.Context, task *core.Task, result *core.ToolResult) error {
+	node, err := a.GraphClient.GetNode(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get task node: %w", err)
+	}
+	if node == nil {
+		return fmt.Errorf("task node not found")
+	}
+
+	node.Data["status"] = string(core.TaskStatusCompleted)
+	node.Data["result"] = map[string]interface{}{
+		"tool_name":    result.ToolName,
+		"command":      result.Command,
+		"exit_code":    result.ExitCode,
+		"stdout":       result.Stdout,
+		"stderr":       result.Stderr,
+		"duration":     result.Duration.String(),
+		"started_at":   result.StartedAt.Format(time.RFC3339),
+		"completed_at": result.CompletedAt.Format(time.RFC3339),
+		"error":        result.Error,
+	}
+	node.Data["updated_at"] = time.Now().Format(time.RFC3339)
+
+	_, err = a.GraphClient.UpdateNode(ctx, task.ID, node.Data)
+	if err != nil {
+		return fmt.Errorf("failed to update task node: %w", err)
+	}
+
+	return nil
+}
+
+// notifyPlanner sends a notification to the planner agent
+func (a *Agent) notifyPlanner(ctx context.Context, intent *core.Intent, msgType core.MessageType) {
+	msg := core.Message{
+		ID:        uuid.New().String(),
+		From:      a.GetType(),
+		To:        core.AgentTypePlanner,
+		Type:      string(msgType),
+		Payload:   intent,
+		Timestamp: time.Now(),
+	}
+
+	if err := a.SendMessage(msg); err != nil {
+		a.Logger.WithError(err).Warn("Failed to notify planner")
+	}
+}
+
+// OnMessage handles incoming messages for the Worker Agent
+func (a *Agent) OnMessage(ctx context.Context, msg core.Message) error {
+	a.Logger.WithFields(logrus.Fields{
+		"message_type": msg.Type,
+		"from":         msg.From,
+	}).Debug("Worker Agent received message")
+
+	// Handle intent assignment messages
+	if msg.Type == string(core.MessageTypeIntentCreated) {
+		// Try to claim the intent
+		if payload, ok := msg.Payload.([]*core.Intent); ok {
+			for _, intent := range payload {
+				// Only claim if we're not busy
+				a.mu.RLock()
+				busy := a.isBusy
+				a.mu.RUnlock()
+
+				if !busy {
+					go func(i *core.Intent) {
+						if err := a.processIntent(context.Background(), i); err != nil {
+							a.Logger.WithError(err).WithField("intent_id", i.ID).Error("Failed to process intent")
+						}
+					}(intent)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// Helper functions
+
+func extractString(m map[string]interface{}, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func extractInt(m map[string]interface{}, key string) int {
+	if v, ok := m[key].(float64); ok {
+		return int(v)
+	}
+	return 0
+}
+
+func extractMap(m map[string]interface{}, key string) map[string]interface{} {
+	if v, ok := m[key].(map[string]interface{}); ok {
+		return v
+	}
+	return nil
+}
+
+func errorToString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

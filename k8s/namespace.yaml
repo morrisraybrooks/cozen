@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cozen
+  labels:
+    name: cozen
+    app: cozen-harness
+    version: v1
+    environment: production

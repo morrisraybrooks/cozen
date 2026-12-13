@@ -1,0 +1,55 @@
+# Go
+bin/
+dist/
+*.exe
+*.so
+*.dll
+*.test
+*.out
+cozen
+
+# Dependency directories
+vendor/
+go.mod
+go.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+logs/
+
+# Database
+*.db
+*.sqlite
+
+# Certificates (keep directory, ignore generated certs)
+certs/*.crt
+certs/*.key
+certs/*.pem
+
+# Next.js (when added)
+node_modules/
+.next/
+out/
+
+# Docker
+.docker/
+
+# Build artifacts
+tmp/
+temp/

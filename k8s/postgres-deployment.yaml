@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cozen-postgres
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: postgres
+    database: postgres
+spec:
+  serviceName: cozen-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cozen-harness
+      component: postgres
+  template:
+    metadata:
+      labels:
+        app: cozen-harness
+        component: postgres
+        database: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:15-alpine
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 5432
+          name: postgres
+          protocol: TCP
+        envFrom:
+        - secretRef:
+            name: cozen-postgres-secrets
+        env:
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: POSTGRES_HOST_AUTH_METHOD
+          value: md5
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: init-db
+          mountPath: /docker-entrypoint-initdb.d
+        livenessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - $(POSTGRES_USER)
+            - -d
+            - $(POSTGRES_DB)
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          successThreshold: 1
+          failureThreshold: 5
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - $(POSTGRES_USER)
+            - -d
+            - $(POSTGRES_DB)
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          successThreshold: 1
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 999
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+      volumes:
+      - name: postgres-data
+        persistentVolumeClaim:
+          claimName: cozen-postgres-pvc
+      - name: init-db
+        configMap:
+          name: cozen-init-db
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cozen-postgres
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: postgres
+    database: postgres
+spec:
+  selector:
+    app: cozen-harness
+    component: postgres
+  ports:
+  - port: 5432
+    targetPort: 5432
+    name: postgres
+    protocol: TCP
+  clusterIP: None

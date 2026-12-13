@@ -1,0 +1,147 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cozen-ingress
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: ingress
+  annotations:
+    # Use the appropriate ingress class for your cluster
+    # Common options: nginx, traefik, alb, etc.
+    kubernetes.io/ingress.class: nginx
+    
+    # Enable SSL/TLS
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    
+    # Configure SSL
+    nginx.ingress.kubernetes.io/ssl-cert: /certs/tls.crt
+    nginx.ingress.kubernetes.io/ssl-key: /certs/tls.key
+    
+    # Enable CORS
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-origin: "*"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, POST, PUT, DELETE, OPTIONS"
+    nginx.ingress.kubernetes.io/cors-allow-headers: "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"
+    nginx.ingress.kubernetes.io/cors-allow-credentials: "true"
+    
+    # Rate limiting
+    nginx.ingress.kubernetes.io/limit-rpm: "100"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
+    nginx.ingress.kubernetes.io/limit-whitelist: "127.0.0.1"
+    
+    # Connection limits
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    
+    # Health check
+    nginx.ingress.kubernetes.io/healthz-path: /api/health
+    nginx.ingress.kubernetes.io/healthz-port: "8080"
+    nginx.ingress.kubernetes.io/healthz-scheme: http
+    
+    # Custom headers
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      add_header X-Frame-Options "DENY" always;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-XSS-Protection "1; mode=block" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+      add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+      add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; frame-src 'none'; object-src 'none'" always;
+
+spec:
+  rules:
+  - host: cozen.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8080
+      
+      # Proxy endpoint
+      - path: /proxy
+        pathType: Prefix
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8081
+      
+      # Health check
+      - path: /api/health
+        pathType: Exact
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8080
+      
+      # API endpoints
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8080
+      
+      # WebSocket
+      - path: /ws
+        pathType: Prefix
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8080
+
+  # Add additional hosts as needed
+  # - host: cozen.internal.example.com
+  #   http:
+  #     paths:
+  #     - path: /
+  #       pathType: Prefix
+  #       backend:
+  #         service:
+  #           name: cozen
+  #           port:
+  #             number: 8080
+  
+  # TLS configuration
+  tls:
+  - hosts:
+    - cozen.example.com
+    secretName: cozen-tls
+
+---
+# Ingress for development (optional)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cozen-ingress-dev
+  namespace: cozen
+  labels:
+    app: cozen-harness
+    component: ingress
+    environment: development
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+
+spec:
+  rules:
+  - host: cozen-dev.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: cozen
+            port:
+              number: 8080
