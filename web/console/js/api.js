@@ -10,19 +10,125 @@ class CozenAPI {
         this.reconnectInterval = 5000; // 5 seconds
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 5;
-        
-        this.initWebSocket();
+
+        // --- auth ---
+        // The API requires a JWT on every /api route except the public ones.
+        // Log in once, cache the token, and attach it to every request.
+        this.tokenKey = 'cozen_access_token';
+        this.token = null;
+        try {
+            this.token = window.localStorage.getItem(this.tokenKey);
+        } catch (e) {
+            // localStorage can be blocked; fall back to in-memory only.
+        }
+        // Credentials come from window.COZEN_CREDENTIALS when set, so the
+        // defaults are not baked into this file for a real deployment.
+        const creds = window.COZEN_CREDENTIALS || {};
+        this.username = creds.username || 'admin';
+        this.password = creds.password || 'admin';
+        // Every request awaits this, so nothing fires before we hold a token.
+        this.authReady = this.ensureAuth();
+
+        this.authReady.finally(() => this.initWebSocket());
     }
 
-    // Get WebSocket URL based on current location
+    // Store a token in memory and, when allowed, in localStorage.
+    setToken(token) {
+        this.token = token;
+        try {
+            if (token) {
+                window.localStorage.setItem(this.tokenKey, token);
+            } else {
+                window.localStorage.removeItem(this.tokenKey);
+            }
+        } catch (e) {
+            // in-memory only
+        }
+    }
+
+    // Exchange username/password for a JWT.
+    async login() {
+        const response = await fetch(this.baseUrl + '/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                username: this.username,
+                password: this.password,
+            }),
+        });
+        if (!response.ok) {
+            this.setToken(null);
+            throw new Error(`Login failed! status: ${response.status}`);
+        }
+        const data = await response.json();
+        if (!data.access_token) {
+            this.setToken(null);
+            throw new Error('Login response carried no access_token');
+        }
+        this.setToken(data.access_token);
+        this.dispatchEvent('auth_ok', { username: this.username });
+        return this.token;
+    }
+
+    // Log in only if we do not already have a token.
+    async ensureAuth() {
+        if (this.token) {
+            return this.token;
+        }
+        try {
+            return await this.login();
+        } catch (error) {
+            console.error('Authentication failed:', error);
+            this.dispatchEvent('auth_error', { error: error.message });
+            throw error;
+        }
+    }
+
+    // Headers for an authenticated request.
+    authHeaders(extra) {
+        const headers = Object.assign({}, extra || {});
+        if (this.token) {
+            headers['Authorization'] = 'Bearer ' + this.token;
+        }
+        return headers;
+    }
+
+    // Run a fetch with the token attached. A 401 means the token expired or
+    // was rejected, so drop it, log in again and retry the call exactly once.
+    async authedFetch(url, options = {}, retry = true) {
+        await this.authReady.catch(() => {});
+        let response = await fetch(url, Object.assign({}, options, {
+            headers: this.authHeaders(options.headers),
+        }));
+        if (response.status === 401 && retry) {
+            this.setToken(null);
+            this.authReady = this.ensureAuth();
+            await this.authReady;
+            response = await fetch(url, Object.assign({}, options, {
+                headers: this.authHeaders(options.headers),
+            }));
+        }
+        return response;
+    }
+
+    // Get WebSocket URL based on current location.
+    // The handshake cannot carry an Authorization header, so the token rides
+    // in the query string; the server validates it before upgrading.
     getWebSocketUrl() {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        return protocol + '//' + window.location.host + '/ws/chat';
+        let url = protocol + '//' + window.location.host + '/ws/chat';
+        if (this.token) {
+            url += '?token=' + encodeURIComponent(this.token);
+        }
+        return url;
     }
 
     // Initialize WebSocket connection
     initWebSocket() {
         try {
+            // Recompute each time: the token may have arrived (or been
+            // refreshed) since the constructor ran.
+            this.wsUrl = this.getWebSocketUrl();
             this.wsConnection = new WebSocket(this.wsUrl);
             
             this.wsConnection.onopen = () => {
@@ -138,7 +244,7 @@ class CozenAPI {
     // GET request
     async get(endpoint) {
         try {
-            const response = await fetch(this.baseUrl + endpoint);
+            const response = await this.authedFetch(this.baseUrl + endpoint);
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
             }
@@ -152,7 +258,7 @@ class CozenAPI {
     // POST request
     async post(endpoint, data) {
         try {
-            const response = await fetch(this.baseUrl + endpoint, {
+            const response = await this.authedFetch(this.baseUrl + endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -172,7 +278,7 @@ class CozenAPI {
     // DELETE request
     async delete(endpoint) {
         try {
-            const response = await fetch(this.baseUrl + endpoint, {
+            const response = await this.authedFetch(this.baseUrl + endpoint, {
                 method: 'DELETE',
             });
             if (!response.ok) {
@@ -241,7 +347,7 @@ class CozenAPI {
     }
 
     async getCACert() {
-        const response = await fetch(this.baseUrl + '/proxy/ca');
+        const response = await this.authedFetch(this.baseUrl + '/proxy/ca');
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
         }

@@ -6,7 +6,9 @@ dist/
 *.dll
 *.test
 *.out
-cozen
+# Anchored: the built binary at the repo root only. Unanchored, this also
+# matched the cmd/cozen/ source directory and kept main.go out of the repo.
+/cozen
 
 # Dependency directories
 vendor/

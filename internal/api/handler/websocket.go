@@ -11,6 +11,8 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"github.com/sirupsen/logrus"
+
+	"github.com/morrisraybrooks/cozen/internal/api/middleware"
 )
 
 // WebSocketMessage represents a message sent over WebSocket
@@ -55,6 +57,33 @@ type WebSocketHandler struct {
 	messageHandlers map[string]func(*WebSocketClient, WebSocketMessage)
 	// logger for the WebSocket handler
 	logger *logrus.Entry
+	// authConfig validates the JWT presented on the handshake. A browser
+	// cannot set an Authorization header on a WebSocket handshake, so the
+	// token arrives as a ?token= query parameter instead. Nil disables the
+	// check.
+	authConfig *middleware.AuthConfig
+}
+
+// SetAuthConfig gives the handler the config it needs to validate handshake
+// tokens. Without it, connections are accepted unauthenticated.
+func (h *WebSocketHandler) SetAuthConfig(config *middleware.AuthConfig) {
+	h.authConfig = config
+}
+
+// authorizeHandshake checks the ?token= query parameter. It reports whether
+// the connection may proceed.
+func (h *WebSocketHandler) authorizeHandshake(r *http.Request) bool {
+	if h.authConfig == nil {
+		return true
+	}
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		return false
+	}
+	if _, err := middleware.ValidateToken(token, h.authConfig); err != nil {
+		return false
+	}
+	return true
 }
 
 // NewWebSocketHandler creates a new WebSocket handler
@@ -95,6 +124,14 @@ func (h *WebSocketHandler) handleChatWebSocket(w http.ResponseWriter, r *http.Re
 
 // handleConnection handles a WebSocket connection
 func (h *WebSocketHandler) handleConnection(w http.ResponseWriter, r *http.Request, connectionType string) {
+	// Reject before upgrading, so the client sees a plain 401 rather than a
+	// socket that opens and then dies.
+	if !h.authorizeHandshake(r) {
+		h.logger.WithField("path", r.URL.Path).Warn("WebSocket handshake rejected: invalid or missing token")
+		http.Error(w, `{"error": "Unauthorized", "message": "Valid token query parameter required"}`, http.StatusUnauthorized)
+		return
+	}
+
 	// Upgrade the HTTP connection to WebSocket
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {

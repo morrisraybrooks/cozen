@@ -30,31 +30,33 @@ func NewProxyHandler(proxyServer *proxy.Server) *ProxyHandler {
 // RegisterRoutes registers proxy-related routes
 func (h *ProxyHandler) RegisterRoutes(router *mux.Router) {
 	// Proxy status and configuration
-	router.HandleFunc("/api/proxy", h.GetProxyStatus).Methods("GET")
-	router.HandleFunc("/api/proxy/config", h.GetProxyConfig).Methods("GET")
-	router.HandleFunc("/api/proxy/config", h.UpdateProxyConfig).Methods("POST")
+	router.HandleFunc("/proxy", h.GetProxyStatus).Methods("GET")
+	router.HandleFunc("/proxy/config", h.GetProxyConfig).Methods("GET")
+	router.HandleFunc("/proxy/config", h.UpdateProxyConfig).Methods("POST")
 
 	// Certificate Authority
-	router.HandleFunc("/api/proxy/ca", h.GetCACert).Methods("GET")
-	router.HandleFunc("/api/proxy/ca/stats", h.GetCAStats).Methods("GET")
+	router.HandleFunc("/proxy/ca", h.GetCACert).Methods("GET")
+	router.HandleFunc("/proxy/ca/stats", h.GetCAStats).Methods("GET")
 
 	// Captures
-	router.HandleFunc("/api/proxy/captures", h.ListCaptures).Methods("GET")
-	router.HandleFunc("/api/proxy/captures/{id}", h.GetCapture).Methods("GET")
-	router.HandleFunc("/api/proxy/captures/search", h.SearchCaptures).Methods("GET")
-	router.HandleFunc("/api/proxy/captures", h.ClearCaptures).Methods("DELETE")
+	router.HandleFunc("/proxy/captures", h.ListCaptures).Methods("GET")
+	// "search" is a literal path and must be registered before the {id}
+	// wildcard, or mux matches it as a capture with id="search".
+	router.HandleFunc("/proxy/captures/search", h.SearchCaptures).Methods("GET")
+	router.HandleFunc("/proxy/captures/{id}", h.GetCapture).Methods("GET")
+	router.HandleFunc("/proxy/captures", h.ClearCaptures).Methods("DELETE")
 
 	// Capture by session
-	router.HandleFunc("/api/proxy/sessions", h.ListSessions).Methods("GET")
-	router.HandleFunc("/api/proxy/sessions/{session_id}/captures", h.GetCapturesBySession).Methods("GET")
+	router.HandleFunc("/proxy/sessions", h.ListSessions).Methods("GET")
+	router.HandleFunc("/proxy/sessions/{session_id}/captures", h.GetCapturesBySession).Methods("GET")
 
 	// Statistics
-	router.HandleFunc("/api/proxy/stats", h.GetProxyStats).Methods("GET")
+	router.HandleFunc("/proxy/stats", h.GetProxyStats).Methods("GET")
 
 	// Actions
-	router.HandleFunc("/api/proxy/start", h.StartProxy).Methods("POST")
-	router.HandleFunc("/api/proxy/stop", h.StopProxy).Methods("POST")
-	router.HandleFunc("/api/proxy/restart", h.RestartProxy).Methods("POST")
+	router.HandleFunc("/proxy/start", h.StartProxy).Methods("POST")
+	router.HandleFunc("/proxy/stop", h.StopProxy).Methods("POST")
+	router.HandleFunc("/proxy/restart", h.RestartProxy).Methods("POST")
 }
 
 // GetProxyStatus returns the current status of the proxy
@@ -383,6 +385,11 @@ func (h *ProxyHandler) ListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessions := h.ProxyServer.GetSessions()
+	// A nil slice marshals to JSON null, and the console calls .map() on
+	// this, so always send an array.
+	if sessions == nil {
+		sessions = []string{}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{

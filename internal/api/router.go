@@ -49,6 +49,28 @@ func NewHandler(proxyServer *proxy.Server) (*Handler, error) {
 	return h, nil
 }
 
+// NewHandlerWithOrchestrator creates a new API handler with a custom orchestrator
+func NewHandlerWithOrchestrator(proxyServer *proxy.Server, orchestrator *core.AgentOrchestrator) (*Handler, error) {
+	// Create WebSocket handler with orchestrator
+	wsHandler := handler.NewWebSocketHandler()
+	wsHandler.Run()
+
+	// Create auth handler with default config
+	authConfig := middleware.DefaultAuthConfig()
+	authHandler := handler.NewAuthHandler(authConfig)
+
+	h := &Handler{
+		AgentHandler:    handler.NewAgentHandler(orchestrator),
+		ProxyHandler:    handler.NewProxyHandler(proxyServer),
+		WebSocketHandler: wsHandler,
+		AuthHandler:     authHandler,
+		AuthConfig:      authConfig,
+		Logger:          logrus.WithField("component", "api"),
+	}
+
+	return h, nil
+}
+
 // RegisterRoutes registers all API routes
 func RegisterRoutes(router *mux.Router, h *Handler) {
 	// Create auth middleware
@@ -89,8 +111,12 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 	// Proxy routes
 	h.ProxyHandler.RegisterRoutes(protectedRouter)
 
-	// WebSocket routes
-	h.WebSocketHandler.RegisterRoutes(protectedRouter)
+	// WebSocket routes.
+	// These go on the ROOT router, not protectedRouter: the console dials
+	// /ws/chat, and a browser cannot attach an Authorization header to a
+	// WebSocket handshake. The handler validates a ?token= parameter itself.
+	h.WebSocketHandler.SetAuthConfig(h.AuthConfig)
+	h.WebSocketHandler.RegisterRoutes(router)
 
 	// User routes (require authentication)
 	protectedRouter.HandleFunc("/auth/me", h.AuthHandler.GetCurrentUser).Methods("GET")
@@ -129,8 +155,8 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 
 	// ========== SERVE STATIC FILES ==========
 
-	// Serve embedded Next.js console
-	router.PathPrefix("/").HandlerFunc(h.ServeConsole)
+	// Redirect root to console
+	router.HandleFunc("/", h.ServeConsole)
 }
 
 // ServeConsole serves the embedded Next.js console

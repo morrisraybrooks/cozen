@@ -286,8 +286,7 @@
                         </div>
                         
                         <div class="chat-input">
-                            <input type="text" id="chatInput" placeholder="Type your message here..." 
-                                   onkeypress="if(event.key==='Enter') sendChatMessage()">
+                            <input type="text" id="chatInput" placeholder="Type your message here...">
                             <button class="btn btn-primary" onclick="sendChatMessage()">Send</button>
                         </div>
                     </div>
@@ -351,9 +350,12 @@
         </footer>
     </div>
 
-    <script src="/console/js/app.js"></script>
-    <script src="/console/js/websocket.js"></script>
+    <!-- api.js first: it creates window.cozenAPI, and websocket.js reads
+         that at parse time (app.js and the page scripts can come after,
+         since they build on DOMContentLoaded or guard on an element). -->
     <script src="/console/js/api.js"></script>
+    <script src="/console/js/websocket.js"></script>
+    <script src="/console/js/app.js"></script>
     <script src="/console/js/pages/dashboard.js"></script>
     <script src="/console/js/pages/agents.js"></script>
     <script src="/console/js/pages/proxy.js"></script>

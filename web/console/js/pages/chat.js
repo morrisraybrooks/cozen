@@ -7,6 +7,10 @@ class CozenChatPage {
         this.messagesContainer = document.getElementById('chatMessages');
         this.input = document.getElementById('chatInput');
         this.currentSession = 'default';
+        // The server broadcasts a chat message back to every client, the
+        // sender included. We render our own message immediately, so remember
+        // what we sent and skip the echo when it returns.
+        this.sentEchoIds = new Set();
         this.init();
     }
 
@@ -22,6 +26,12 @@ class CozenChatPage {
 
         // Setup message handlers
         this.api.onMessage('chat', (message) => {
+            const echoId = message && message.data && message.data.client_msg_id;
+            if (echoId && this.sentEchoIds.has(echoId)) {
+                // Our own message coming back; already on screen.
+                this.sentEchoIds.delete(echoId);
+                return;
+            }
             this.addMessage(message);
         });
 
@@ -48,16 +58,23 @@ class CozenChatPage {
         const text = this.input.value.trim();
         if (!text) return;
 
+        // Tag this message so we can recognise the server's echo of it.
+        const echoId = 'c' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+        this.sentEchoIds.add(echoId);
+
         // Add user message to UI
         this.addMessage({
             type: 'chat',
-            data: { message: text, from: 'user' },
+            data: { message: text, from: 'user', client_msg_id: echoId },
             timestamp: new Date().toISOString(),
             session_id: this.currentSession
         });
 
         // Send via WebSocket
-        window.cozenWebSocket.sendChatMessage(text);
+        window.cozenWebSocket.send({
+            type: 'chat',
+            data: { message: text, client_msg_id: echoId }
+        });
 
         // Clear input
         this.input.value = '';

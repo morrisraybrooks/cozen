@@ -434,12 +434,9 @@ class CozenApp {
             this.showProgress(message);
         });
 
-        // Chat messages
-        this.api.onMessage('chat', (message) => {
-            if (window.cozenChatPage) {
-                window.cozenChatPage.addMessage(message);
-            }
-        });
+        // Chat messages are handled by CozenChatPage, which registers its own
+        // 'chat' handler. Registering a second one here rendered every
+        // incoming message twice.
 
         // Connection events
         this.api.onMessage('ws_connect', (message) => {
@@ -591,7 +588,7 @@ class CozenApp {
 }
 
 // Global functions for HTML onclick handlers
-default function startProxy() {
+function startProxy() {
     if (window.cozenApp) {
         window.cozenApp.api.startProxy().then(() => {
             window.cozenApp.showNotification('Proxy started', 'success');
