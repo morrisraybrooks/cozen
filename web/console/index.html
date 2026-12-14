@@ -342,6 +342,42 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Model pool: endpoints and which agent uses which -->
+                <div class="card pool-card">
+                    <div class="card-header">
+                        <h3>AI Models</h3>
+                        <button class="btn btn-secondary btn-sm" onclick="addPoolModel()">Add model</button>
+                    </div>
+                    <div class="card-body">
+                        <p class="pool-hint">
+                            Add one entry per endpoint. A RunPod pod is an
+                            OpenAI-compatible URL ending in <code>/v1</code>.
+                            Lower priority is tried first.
+                        </p>
+                        <div id="poolModels" class="pool-models"></div>
+                    </div>
+                </div>
+
+                <div class="card pool-card">
+                    <div class="card-header">
+                        <h3>Which model each agent uses</h3>
+                    </div>
+                    <div class="card-body">
+                        <p class="pool-hint">
+                            Pick the order each agent tries. If its first
+                            choice fails or is cooling down, it falls to the
+                            next. Leave every box clear to use priority order.
+                        </p>
+                        <div id="poolAssignments" class="pool-assignments"></div>
+                    </div>
+                </div>
+
+                <div class="pool-actions">
+                    <button class="btn btn-primary" onclick="savePool()">Save models</button>
+                    <button class="btn btn-secondary" onclick="reloadPool()">Discard changes</button>
+                    <span id="poolStatus" class="pool-status"></span>
+                </div>
             </div>
         </main>
 
@@ -362,5 +398,6 @@
     <script src="/console/js/pages/proxy.js"></script>
     <script src="/console/js/pages/captures.js"></script>
     <script src="/console/js/pages/chat.js"></script>
+    <script src="/console/js/pages/pool.js"></script>
 </body>
 </html>

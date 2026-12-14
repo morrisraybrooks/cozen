@@ -844,3 +844,196 @@ html, body {
     padding: 0.125rem 0.25rem;
     border-radius: 3px;
 }
+
+/* ---- Model pool on the Settings page ---- */
+
+.pool-card {
+    margin-top: 1.5rem;
+}
+
+.pool-card .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.pool-hint {
+    color: var(--text-secondary);
+    font-size: 1rem;
+    line-height: 1.6;
+    margin: 0 0 1.25rem 0;
+}
+
+.pool-hint code {
+    color: var(--text-primary);
+}
+
+.pool-empty {
+    color: var(--text-secondary);
+    font-size: 1.05rem;
+    padding: 1rem 0;
+}
+
+.pool-model {
+    border: 1px solid var(--card-border);
+    border-radius: 8px;
+    padding: 1.1rem;
+    margin-bottom: 1.1rem;
+    background: var(--background-color);
+}
+
+.pool-model-head {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+}
+
+.pool-name {
+    font-size: 1.15rem;
+    font-weight: 600;
+    flex: 1 1 14rem;
+}
+
+/* Two columns on a wide screen, one on a narrow one. Big targets: these
+   get read and typed into, not skimmed. */
+.pool-model-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+    gap: 1rem;
+}
+
+.pool-model-grid label,
+.pool-assignment label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+}
+
+.pool-input {
+    background: var(--card-background);
+    border: 1px solid var(--card-border);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 1.05rem;
+    padding: 0.6rem 0.7rem;
+    width: 100%;
+}
+
+.pool-input:focus {
+    border-color: var(--primary-light);
+    outline: none;
+}
+
+.pool-check {
+    flex-direction: row !important;
+    align-items: center;
+    gap: 0.6rem !important;
+    font-size: 1.05rem;
+    color: var(--text-primary);
+}
+
+.pool-check input {
+    width: 1.2rem;
+    height: 1.2rem;
+}
+
+.pool-badge {
+    border-radius: 999px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 0.25rem 0.7rem;
+    text-transform: uppercase;
+}
+
+.pool-badge.ok {
+    background: rgba(16, 185, 129, 0.15);
+    color: var(--success-color);
+}
+
+.pool-badge.cooling {
+    background: rgba(245, 158, 11, 0.15);
+    color: var(--warning-color);
+}
+
+.pool-badge.off,
+.pool-badge.unknown {
+    background: rgba(100, 116, 139, 0.2);
+    color: var(--text-muted);
+}
+
+.pool-counts {
+    color: var(--text-muted);
+    font-size: 0.95rem;
+}
+
+.pool-error {
+    color: var(--danger-color);
+    font-size: 0.95rem;
+    margin: 0.8rem 0 0 0;
+    word-break: break-word;
+}
+
+.pool-test-result {
+    font-size: 1rem;
+    margin: 0.8rem 0 0 0;
+    word-break: break-word;
+}
+
+.pool-test-result.ok {
+    color: var(--success-color);
+}
+
+.pool-test-result.error {
+    color: var(--danger-color);
+}
+
+.pool-assignment {
+    align-items: end;
+    border-bottom: 1px solid var(--card-border);
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: 9rem 1fr 1fr;
+    padding: 0.9rem 0;
+}
+
+.pool-assignment:last-child {
+    border-bottom: none;
+}
+
+.pool-role {
+    color: var(--text-primary);
+    font-size: 1.15rem;
+    font-weight: 600;
+    text-transform: capitalize;
+}
+
+.pool-actions {
+    align-items: center;
+    display: flex;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin: 1.5rem 0 2rem 0;
+}
+
+.pool-status {
+    font-size: 1.05rem;
+}
+
+.pool-status.ok {
+    color: var(--success-color);
+}
+
+.pool-status.error {
+    color: var(--danger-color);
+}
+
+@media (max-width: 700px) {
+    .pool-assignment {
+        grid-template-columns: 1fr;
+    }
+}

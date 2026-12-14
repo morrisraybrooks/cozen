@@ -358,6 +358,11 @@ class CozenApp {
             setText('dbName', db.database);
             setText('serverHost', server.host);
             setText('serverPort', server.port);
+
+            // The model pool lives on this page too.
+            if (window.cozenPoolPage) {
+                window.cozenPoolPage.refresh();
+            }
         } catch (error) {
             console.error('Failed to load settings:', error);
             ['dbHost', 'dbPort', 'dbName', 'serverHost', 'serverPort']

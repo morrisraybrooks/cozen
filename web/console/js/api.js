@@ -275,6 +275,26 @@ class CozenAPI {
         }
     }
 
+    // PUT request.
+    // Unlike post(), this surfaces the server's own error text: the pool
+    // endpoint explains exactly which field is wrong, and "HTTP error!
+    // status: 400" would throw that away.
+    async put(endpoint, data) {
+        const response = await this.authedFetch(this.baseUrl + endpoint, {
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(data),
+        });
+
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error((body && body.error) || `HTTP error! status: ${response.status}`);
+        }
+        return body;
+    }
+
     // DELETE request
     async delete(endpoint) {
         try {
@@ -315,6 +335,19 @@ class CozenAPI {
     // Sanitized server/database settings. Carries no password or key.
     async getSystemConfig() {
         return this.get('/config');
+    }
+
+    // Model pool. API keys come back masked, never in plain text.
+    async getLLMPool() {
+        return this.get('/llm/pool');
+    }
+
+    async saveLLMPool(config) {
+        return this.put('/llm/pool', config);
+    }
+
+    async testLLMModel(model) {
+        return this.post('/llm/pool/test', model);
     }
 
     async updateProxyConfig(config) {

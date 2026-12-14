@@ -11,6 +11,7 @@ import (
 	"github.com/morrisraybrooks/cozen/internal/agent/core"
 	"github.com/morrisraybrooks/cozen/internal/api/handler"
 	"github.com/morrisraybrooks/cozen/internal/api/middleware"
+	"github.com/morrisraybrooks/cozen/internal/llm"
 	"github.com/morrisraybrooks/cozen/internal/proxy"
 )
 
@@ -26,10 +27,19 @@ type Handler struct {
 	// Orchestrator is kept so the WebSocket chat route can reach the agents.
 	Orchestrator *core.AgentOrchestrator
 
+	// LLMHandler serves the model pool. It is nil until SetLLMPool is called.
+	LLMHandler *handler.LLMHandler
+
 	// SystemInfo is the sanitized configuration shown on the console's
 	// Settings page. main owns the real Config struct, so it fills this in.
 	// Never put the database password or any key in here.
 	SystemInfo map[string]interface{}
+}
+
+// SetLLMPool wires the model pool into the API. Call it before
+// RegisterRoutes, or the pool routes are not served.
+func (h *Handler) SetLLMPool(pool *llm.Pool, store *llm.Store) {
+	h.LLMHandler = handler.NewLLMHandler(pool, store)
 }
 
 // SetSystemInfo sets the sanitized configuration served at /api/config.
@@ -138,6 +148,11 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 
 	// Sanitized server/database configuration for the Settings page.
 	protectedRouter.HandleFunc("/config", h.GetConfig).Methods("GET")
+
+	// Model pool: endpoints, per-agent assignment and health.
+	if h.LLMHandler != nil {
+		h.LLMHandler.RegisterRoutes(protectedRouter)
+	}
 
 	// Proxy routes
 	h.ProxyHandler.RegisterRoutes(protectedRouter)

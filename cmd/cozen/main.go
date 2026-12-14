@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sort"
 	"flag"
 	"fmt"
 	"net/http"
@@ -126,6 +127,26 @@ func main() {
 	
 	// Create LLM client
 	llmClient := llm.NewClient(config.Agents.LLMEndpoints, config.Agents.LLMAPIKeys)
+
+	// Model pool. config.yaml seeds it; anything saved from the console's
+	// Settings page is kept in llmPoolPath and wins from then on, so a new
+	// RunPod URL does not mean editing YAML and restarting.
+	llmPoolStore := llm.NewStore(llmPoolPath)
+	poolConfig := poolFromConfig(config)
+	if saved, err := llmPoolStore.Load(); err != nil {
+		logrus.WithError(err).Warn("Could not read the saved model pool; using config.yaml")
+	} else if saved != nil {
+		poolConfig = *saved
+		logrus.WithField("models", len(poolConfig.Models)).Info("Loaded the saved model pool")
+	}
+	if err := poolConfig.Validate(); err != nil {
+		logrus.WithError(err).Warn("Model pool is not valid; starting with it disabled")
+		poolConfig = llm.Config{}
+	}
+	llmPool := llm.NewPool(poolConfig)
+	if len(poolConfig.Models) == 0 {
+		logrus.Warn("No models configured. Add one on the console's Settings page.")
+	}
 	
 	// Create tool executor
 	pluginManager := plugin.NewPluginManager()
@@ -176,7 +197,7 @@ func main() {
 			WorkDir:      "/tmp/cozen-worker",
 			Shell:        "/bin/bash",
 		}
-		orchestrator.Register(worker.NewAgent(graphClient, llmClient, workerConfig))
+		orchestrator.Register(worker.NewAgent(graphClient, llmPool.ClientFor("worker"), workerConfig))
 	}
 
 	reporterConfig := &reporter.Config{
@@ -188,25 +209,36 @@ func main() {
 	chatConfig := &chat.Config{
 		ConversationTimeout: 1 * time.Hour,
 		MaxConversations:    10,
+		// The pool chooses the endpoint and the model name, so neither is
+		// set here. Without this the console's chat box answered commands
+		// only and never reached a model at all.
+		LLMConfig: chat.LLMConfig{
+			Enabled:     true,
+			MaxTokens:   1024,
+			Temperature: 0.7,
+			SystemPrompt: "You are Cozen, a penetration testing harness. " +
+				"Answer the operator briefly and concretely.",
+		},
 	}
 
-	orchestrator.Register(goals.NewAgent(graphClient, llmClient, &goals.Config{
+	orchestrator.Register(goals.NewAgent(graphClient, llmPool.ClientFor("goals"), &goals.Config{
 		MaxDescriptionLength: 5000,
 		DefaultScope:         config.Agents.ScopeBoundaries,
 		DefaultRules:          config.Agents.Rules,
 		LLMConfig: goals.LLMConfig{
-			Enabled:        true,
-			Model:          config.Agents.LLMEndpoints["openai"],
-			Provider:       "openai",
-			MaxTokens:      2000,
-			Temperature:    0.7,
+			Enabled: true,
+			// The pool decides which endpoint and which model name to use,
+			// so these are not set here. This used to pass an endpoint URL
+			// as the model name.
+			MaxTokens:   2000,
+			Temperature: 0.7,
 			PromptTemplate: "",
 		},
 	}))
-	orchestrator.Register(planner.NewAgent(graphClient, llmClient, plannerConfig))
-	orchestrator.Register(chat.NewAgent(graphClient, llmClient, chatConfig))
-	orchestrator.Register(reporter.NewAgent(graphClient, llmClient, reporterConfig))
-	orchestrator.Register(retester.NewAgent(graphClient, llmClient, &retester.Config{}))
+	orchestrator.Register(planner.NewAgent(graphClient, llmPool.ClientFor("planner"), plannerConfig))
+	orchestrator.Register(chat.NewAgent(graphClient, llmPool.ClientFor("chat"), chatConfig))
+	orchestrator.Register(reporter.NewAgent(graphClient, llmPool.ClientFor("reporter"), reporterConfig))
+	orchestrator.Register(retester.NewAgent(graphClient, llmPool.ClientFor("retester"), &retester.Config{}))
 	
 	// Start all agents
 	logrus.Info("Starting agents...")
@@ -223,6 +255,9 @@ func main() {
 	}
 	// Sanitized configuration for the console's Settings page.
 	// Deliberately omits Database.Password and every LLM API key.
+	// Serve the model pool to the console's Settings page.
+	apiHandler.SetLLMPool(llmPool, llmPoolStore)
+
 	apiHandler.SetSystemInfo(map[string]interface{}{
 		"server": map[string]interface{}{
 			"host": config.Server.Host,
@@ -540,4 +575,65 @@ func noCache(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// llmPoolPath is where pool edits made in the console are stored. It sits
+// under data/, which is not in version control: it holds API keys.
+const llmPoolPath = "data/llm_pool.json"
+
+// poolFromConfig seeds a model pool from config.yaml.
+//
+// The old llm_endpoints/llm_api_keys maps are keyed by provider name and
+// carry no model name, so each one becomes a pool entry whose model name
+// must still be filled in on the Settings page. An entry without a key is
+// left disabled rather than failing on first use.
+func poolFromConfig(config *Config) llm.Config {
+	out := llm.Config{
+		Assignments:            map[string][]string{},
+		DefaultCooldownSeconds: 60,
+	}
+
+	priority := 10
+	for provider, endpoint := range config.Agents.LLMEndpoints {
+		if endpoint == "" {
+			continue
+		}
+
+		kind := llm.KindOpenAI
+		if provider == "anthropic" {
+			kind = llm.KindAnthropic
+		}
+
+		key := config.Agents.LLMAPIKeys[provider]
+		out.Models = append(out.Models, llm.ModelSpec{
+			Name:     provider,
+			Kind:     kind,
+			BaseURL:  endpoint,
+			Model:    defaultModelFor(provider),
+			APIKey:   key,
+			Priority: priority,
+			// Without a key these cannot work, so do not let an agent pick
+			// one up and fail; the operator enables it after filling it in.
+			Enabled: key != "",
+		})
+		priority += 10
+	}
+
+	sort.Slice(out.Models, func(i, j int) bool { return out.Models[i].Name < out.Models[j].Name })
+	return out
+}
+
+// defaultModelFor gives a sensible starting model name per provider.
+// It is only a starting point: the Settings page can change it.
+func defaultModelFor(provider string) string {
+	switch provider {
+	case "openai":
+		return "gpt-4o-mini"
+	case "anthropic":
+		return "claude-sonnet-4-20250514"
+	case "deepseek":
+		return "deepseek-chat"
+	default:
+		return provider
+	}
 }
