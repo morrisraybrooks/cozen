@@ -198,6 +198,39 @@ func (r *GraphRepository) UpdateNodeWithMetadata(
 	return &node, nil
 }
 
+// ClaimIntentNode atomically assigns a pending intent to one worker.
+//
+// This is the fix for the duplicate-worker bug: every worker used to
+// read the intent, see it unassigned, and write its own name, so all of
+// them "won" and ran the same scan at once. Here the assignment is a
+// single conditional UPDATE. Postgres row-locks the intent, so if two
+// workers race, the second re-evaluates the WHERE against the row the
+// first already changed (status is no longer 'pending'), matches no row,
+// and is told it lost. Exactly one worker gets claimed=true.
+func (r *GraphRepository) ClaimIntentNode(ctx context.Context, intentID, worker string) (bool, error) {
+	if intentID == "" {
+		return false, fmt.Errorf("intent ID cannot be empty")
+	}
+
+	query := `
+		UPDATE nodes
+		SET data = jsonb_set(
+		             jsonb_set(data, '{assigned_worker}', to_jsonb($2::text), true),
+		             '{status}', to_jsonb('assigned'::text), true),
+		    updated_at = NOW()
+		WHERE id = $1
+		  AND type = 'intent'
+		  AND COALESCE(data->>'assigned_worker', '') = ''
+		  AND data->>'status' = 'pending'
+	`
+
+	tag, err := r.conn.Pool.Exec(ctx, query, intentID, worker)
+	if err != nil {
+		return false, fmt.Errorf("failed to claim intent: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // DeleteNode removes a node from the graph (and its edges via CASCADE)
 func (r *GraphRepository) DeleteNode(ctx context.Context, id string) error {
 	if id == "" {

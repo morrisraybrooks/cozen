@@ -6,6 +6,7 @@ import (
 	"os"
 	
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,9 +15,30 @@ import (
 
 // MockGraphClient implements core.GraphClient for testing
 type MockGraphClient struct {
+	mu      sync.Mutex
 	Nodes   []*core.Node
 	Edges   []*core.Edge
 	LastErr error
+}
+
+// ClaimIntentNode mirrors the Postgres atomic claim: under a lock, only
+// the first caller for a still-pending, still-unassigned intent wins.
+func (m *MockGraphClient) ClaimIntentNode(ctx context.Context, intentID, worker string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, n := range m.Nodes {
+		if n.ID != intentID || n.Type != "intent" {
+			continue
+		}
+		assigned, _ := n.Data["assigned_worker"].(string)
+		if assigned != "" || n.Data["status"] != string(core.IntentStatusPending) {
+			return false, nil
+		}
+		n.Data["assigned_worker"] = worker
+		n.Data["status"] = string(core.IntentStatusAssigned)
+		return true, nil
+	}
+	return false, nil
 }
 
 func (m *MockGraphClient) CreateNode(ctx context.Context, nodeType string, data map[string]interface{}) (*core.Node, error) {
@@ -61,6 +83,8 @@ func (m *MockGraphClient) UpdateNode(ctx context.Context, id string, data map[st
 }
 
 func (m *MockGraphClient) QueryNodes(ctx context.Context, filters map[string]interface{}, limit, offset int) ([]*core.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.LastErr != nil {
 		return nil, m.LastErr
 	}
@@ -87,7 +111,20 @@ func (m *MockGraphClient) QueryNodes(ctx context.Context, filters map[string]int
 				}
 			}
 		}
-		result = append(result, n)
+		// Return a copy, as the real Postgres-backed client does: each
+		// caller scans its own row, so one worker reading a candidate's
+		// data never races another worker mutating the stored node.
+		cp := &core.Node{
+			ID:        n.ID,
+			Type:      n.Type,
+			CreatedAt: n.CreatedAt,
+			UpdatedAt: n.UpdatedAt,
+			Data:      make(map[string]interface{}, len(n.Data)),
+		}
+		for k, v := range n.Data {
+			cp.Data[k] = v
+		}
+		result = append(result, cp)
 	}
 	return result, nil
 }
@@ -426,14 +463,16 @@ func TestStoreTask(t *testing.T) {
 		t.Error("Expected edge to be created")
 	}
 
-	// Verify edge connects intent to task
+	// The edge target must be the id the graph actually assigned the task
+	// node (storeTask also updates task.ID to it), not the local "task-1"
+	// that was never stored. See TestStoreTask_EdgeTargetsStoredNode.
 	if len(graphClient.Edges) > 0 {
 		edge := graphClient.Edges[0]
 		if edge.SourceID != "intent-1" {
 			t.Errorf("Expected source ID intent-1, got %s", edge.SourceID)
 		}
-		if edge.TargetID != "task-1" {
-			t.Errorf("Expected target ID task-1, got %s", edge.TargetID)
+		if edge.TargetID != task.ID {
+			t.Errorf("edge target %q does not match stored task node %q", edge.TargetID, task.ID)
 		}
 	}
 }
@@ -652,5 +691,107 @@ func TestErrorToString(t *testing.T) {
 	testErr := fmt.Errorf("test error")
 	if errorToString(testErr) != "test error" {
 		t.Errorf("Expected 'test error', got '%s'", errorToString(testErr))
+	}
+}
+
+// TestClaimIntent_NoDuplicateClaims is the regression test for the
+// duplicate-worker bug: with one pending intent and many workers all
+// claiming at once, exactly one worker must win it.
+func TestClaimIntent_NoDuplicateClaims(t *testing.T) {
+	graph := &MockGraphClient{
+		Nodes: []*core.Node{
+			{
+				ID:   "intent-1",
+				Type: "intent",
+				Data: map[string]interface{}{
+					"status": string(core.IntentStatusPending),
+					"title":  "Vulnerability Scan",
+				},
+				CreatedAt: time.Now(),
+			},
+		},
+	}
+	llm := &MockLLMClient{}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	var winMu sync.Mutex
+	wins := 0
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			agent := NewAgent(graph, llm, &Config{WorkerID: id})
+			intent, err := agent.ClaimIntent(context.Background())
+			if err != nil {
+				t.Errorf("worker %d: unexpected error: %v", id, err)
+				return
+			}
+			if intent != nil {
+				winMu.Lock()
+				wins++
+				winMu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if wins != 1 {
+		t.Fatalf("expected exactly 1 worker to claim the intent, got %d", wins)
+	}
+}
+
+// TestStoreTask_EdgeTargetsStoredNode is the regression test for the edge
+// foreign-key bug: storeTask must build the intent->task edge against the
+// id the graph actually assigned the task node, not the worker's local
+// pre-generated id (which was never stored).
+func TestStoreTask_EdgeTargetsStoredNode(t *testing.T) {
+	graph := &MockGraphClient{
+		Nodes: []*core.Node{
+			{ID: "intent-real", Type: "intent", Data: map[string]interface{}{"status": "assigned"}},
+		},
+	}
+	agent := NewAgent(graph, &MockLLMClient{}, &Config{WorkerID: 0})
+
+	task := &core.Task{
+		ID:        "local-task-id",
+		IntentID:  "intent-real",
+		Type:      "vulnerability_scan",
+		Status:    string(core.TaskStatusInProgress),
+		Payload:   map[string]interface{}{"tool": "nmap"},
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+
+	if err := agent.storeTask(context.Background(), task); err != nil {
+		t.Fatalf("storeTask: %v", err)
+	}
+
+	// Find the task node the graph actually stored.
+	var storedTaskID string
+	for _, n := range graph.Nodes {
+		if n.Type == string(core.NodeTypeTask) {
+			storedTaskID = n.ID
+		}
+	}
+	if storedTaskID == "" {
+		t.Fatal("no task node was stored")
+	}
+
+	// Exactly one intent->task edge, and its target must be a node that exists.
+	if len(graph.Edges) != 1 {
+		t.Fatalf("expected 1 edge, got %d", len(graph.Edges))
+	}
+	edge := graph.Edges[0]
+	if edge.TargetID != storedTaskID {
+		t.Fatalf("edge target %q does not match stored task node %q (FK would fail)", edge.TargetID, storedTaskID)
+	}
+	if _, err := graph.GetNode(context.Background(), edge.TargetID); err != nil {
+		t.Fatalf("edge target node not found: %v", err)
+	}
+	// And task.ID must have been updated so later result writes hit the real node.
+	if task.ID != storedTaskID {
+		t.Fatalf("task.ID %q was not updated to stored id %q", task.ID, storedTaskID)
 	}
 }

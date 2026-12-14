@@ -169,14 +169,23 @@ func (a *Agent) Stop(ctx context.Context) error {
 	return a.BaseAgent.Stop(ctx)
 }
 
-// ClaimIntent tries to claim an available intent
+// intentClaimer is an optional capability a GraphClient may provide:
+// an atomic "claim this intent for this worker" that tells the caller
+// whether it actually won the row. The Postgres-backed client implements
+// it; test fakes may too. When the client does not provide it, the worker
+// falls back to a (racy) read-then-write, which is only safe with a single
+// worker.
+type intentClaimer interface {
+	ClaimIntentNode(ctx context.Context, intentID, worker string) (bool, error)
+}
+
+// ClaimIntent tries to claim an available intent.
+//
+// Several workers run this loop at once. The assignment MUST be atomic or
+// every worker claims the same intent and runs the same scan N times (the
+// duplicate-worker bug). So we fetch pending candidates, then for each one
+// ask the graph to claim it atomically and only proceed if we won the row.
 func (a *Agent) ClaimIntent(ctx context.Context) (*core.Intent, error) {
-	// Query for pending intents.
-	//
-	// The filter does NOT include assigned_worker: a nil value there
-	// becomes `data->>'assigned_worker' = NULL` in SQL, which matches no
-	// row, so no worker ever claimed anything. Instead we fetch pending
-	// intents and pick the first one still unassigned.
 	filters := map[string]interface{}{
 		"type":   "intent",
 		"status": string(core.IntentStatusPending),
@@ -187,52 +196,60 @@ func (a *Agent) ClaimIntent(ctx context.Context) (*core.Intent, error) {
 		return nil, fmt.Errorf("failed to query intents: %w", err)
 	}
 
-	var intentNode *core.Node
+	worker := fmt.Sprintf("worker-%d", a.workerID)
+	claimer, canClaim := a.GraphClient.(intentClaimer)
+
 	for _, n := range nodes {
-		if assigned, _ := n.Data["assigned_worker"].(string); assigned == "" {
-			intentNode = n
-			break
+		if assigned, _ := n.Data["assigned_worker"].(string); assigned != "" {
+			continue // already taken by someone else
 		}
+
+		if canClaim {
+			won, err := claimer.ClaimIntentNode(ctx, n.ID, worker)
+			if err != nil {
+				return nil, fmt.Errorf("failed to claim intent: %w", err)
+			}
+			if !won {
+				continue // another worker beat us to this one; try the next
+			}
+		} else {
+			// Fallback for clients without atomic claim (single-worker only).
+			n.Data["status"] = string(core.IntentStatusAssigned)
+			n.Data["assigned_worker"] = worker
+			n.Data["updated_at"] = time.Now().Format(time.RFC3339)
+			if _, err := a.GraphClient.UpdateNode(ctx, n.ID, n.Data); err != nil {
+				return nil, fmt.Errorf("failed to update intent: %w", err)
+			}
+		}
+
+		intent := &core.Intent{
+			ID:             n.ID,
+			GoalID:         extractString(n.Data, "goal_id"),
+			Title:          extractString(n.Data, "title"),
+			Description:    extractString(n.Data, "description"),
+			Priority:       extractInt(n.Data, "priority"),
+			Status:         string(core.IntentStatusAssigned),
+			Parameters:     extractMap(n.Data, "parameters"),
+			CreatedAt:      n.CreatedAt,
+			UpdatedAt:      time.Now(),
+			AssignedWorker: worker,
+		}
+
+		a.mu.Lock()
+		a.currentIntent = intent
+		a.isBusy = true
+		a.mu.Unlock()
+
+		a.Logger.WithFields(logrus.Fields{
+			"worker_id": a.workerID,
+			"intent_id": intent.ID,
+			"title":     intent.Title,
+		}).Info("Claimed intent")
+
+		return intent, nil
 	}
-	if intentNode == nil {
-		return nil, nil // No unclaimed intents
-	}
-	intent := &core.Intent{
-		ID:             intentNode.ID,
-		GoalID:         extractString(intentNode.Data, "goal_id"),
-		Title:          extractString(intentNode.Data, "title"),
-		Description:    extractString(intentNode.Data, "description"),
-		Priority:       extractInt(intentNode.Data, "priority"),
-		Status:         string(core.IntentStatusAssigned),
-		Parameters:     extractMap(intentNode.Data, "parameters"),
-		CreatedAt:      intentNode.CreatedAt,
-		UpdatedAt:      time.Now(),
-		AssignedWorker: fmt.Sprintf("worker-%d", a.workerID),
-	}
 
-	// Update intent to assign to this worker
-	intentNode.Data["status"] = string(core.IntentStatusAssigned)
-	intentNode.Data["assigned_worker"] = intent.AssignedWorker
-	intentNode.Data["updated_at"] = intent.UpdatedAt.Format(time.RFC3339)
-
-	_, err = a.GraphClient.UpdateNode(ctx, intentNode.ID, intentNode.Data)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update intent: %w", err)
-	}
-
-	// Mark as busy
-	a.mu.Lock()
-	a.currentIntent = intent
-	a.isBusy = true
-	a.mu.Unlock()
-
-	a.Logger.WithFields(logrus.Fields{
-		"worker_id": a.workerID,
-		"intent_id": intent.ID,
-		"title":     intent.Title,
-	}).Info("Claimed intent")
-
-	return intent, nil
+	return nil, nil // No unclaimed intents we could win
 }
 
 // processIntent processes a claimed intent
@@ -520,10 +537,14 @@ func (a *Agent) storeTask(ctx context.Context, task *core.Task) error {
 		},
 	}
 
-	_, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeTask), node.Data)
+	created, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeTask), node.Data)
 	if err != nil {
 		return fmt.Errorf("failed to create task node: %w", err)
 	}
+	// The graph assigns its own id; adopt it so the edge below and later
+	// result writes (updateTaskResult) reference the node that was stored,
+	// not the local pre-generated id that never existed in the database.
+	task.ID = created.ID
 
 	// Create edge from intent to task
 	intentNode, err := a.GraphClient.GetNode(ctx, task.IntentID)
@@ -534,7 +555,7 @@ func (a *Agent) storeTask(ctx context.Context, task *core.Task) error {
 		return fmt.Errorf("intent node not found")
 	}
 
-	_, err = a.GraphClient.CreateEdge(ctx, intentNode.ID, task.ID, string(core.EdgeTypeContains), map[string]interface{}{
+	_, err = a.GraphClient.CreateEdge(ctx, intentNode.ID, created.ID, string(core.EdgeTypeContains), map[string]interface{}{
 		"relationship": "intent_to_task",
 	})
 	if err != nil {

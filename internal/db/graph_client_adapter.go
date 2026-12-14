@@ -47,6 +47,13 @@ func (a *GraphClientAdapter) QueryEdges(ctx context.Context, sourceID string, ta
 	return a.repo.QueryEdges(ctx, sourceID, targetID, edgeType)
 }
 
+// ClaimIntentNode atomically assigns a pending intent to one worker.
+// The worker agent type-asserts for this method; the real Postgres-backed
+// client provides it, so claims never collide in production.
+func (a *GraphClientAdapter) ClaimIntentNode(ctx context.Context, intentID, worker string) (bool, error) {
+	return a.repo.ClaimIntentNode(ctx, intentID, worker)
+}
+
 // DeleteNode removes a node from the graph
 func (a *GraphClientAdapter) DeleteNode(ctx context.Context, id string) error {
 	return a.repo.DeleteNode(ctx, id)

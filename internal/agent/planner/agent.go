@@ -154,6 +154,13 @@ func (a *Agent) plan(ctx context.Context) error {
 		return fmt.Errorf("failed to load pending goals: %w", err)
 	}
 
+	// Step 1b: Rebuild in-memory intent tracking from the graph. The old
+	// code keyed activeIntents by a local id that never matched the stored
+	// node, so it never shrank: after MaxActiveIntents intents the planner
+	// stopped creating new ones and every new goal sat forever at "waiting
+	// for the Planner". Reconciling here keeps the gate honest.
+	a.reconcileIntents(ctx)
+
 	// Step 2: For each goal, check if it needs new intents
 	for _, goal := range goals {
 		// Skip if goal is already being tracked
@@ -192,13 +199,41 @@ func (a *Agent) plan(ctx context.Context) error {
 		a.notifyWorkers(ctx, intents)
 	}
 
-	// Step 3: Check for completed intents and update goal status
+	// Step 3: Resolve goals whose intents have all finished, reading the
+	// graph directly (not the stale in-memory intent statuses).
 	a.checkCompletedIntents(ctx)
 
-	// Step 4: Clean up completed intents
-	a.cleanupCompletedIntents()
-
 	return nil
+}
+
+// reconcileIntents refreshes activeIntents from the graph, keeping only
+// intents that are still in flight (not completed/failed/skipped), keyed by
+// their real node id. This both frees MaxActiveIntents capacity as work
+// finishes and makes the id-keyed message path (handleIntentCompleted) line
+// up with the ids workers actually report.
+func (a *Agent) reconcileIntents(ctx context.Context) {
+	nodes, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": string(core.NodeTypeIntent)}, 1000, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to reconcile intents")
+		return
+	}
+	active := make(map[string]*core.Intent)
+	for _, n := range nodes {
+		status := extractString(n.Data, "status")
+		if status == string(core.IntentStatusCompleted) ||
+			status == string(core.IntentStatusFailed) ||
+			status == "skipped" {
+			continue
+		}
+		active[n.ID] = &core.Intent{
+			ID:     n.ID,
+			GoalID: extractString(n.Data, "goal_id"),
+			Title:  extractString(n.Data, "title"),
+			Status: status,
+		}
+	}
+	a.activeIntents = active
 }
 
 // OnMessage handles incoming messages for the Planner Agent
@@ -522,10 +557,13 @@ func createIntent(goalID, title, description string, priority int, target, targe
 // storeIntent stores an intent in the knowledge graph
 func (a *Agent) storeIntent(ctx context.Context, node *core.Node) error {
 	// Create node for intent
-	_, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), node.Data)
+	created, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), node.Data)
 	if err != nil {
 		return fmt.Errorf("failed to create intent node: %w", err)
 	}
+	// The graph assigns its own id; adopt it so the edge below targets the
+	// node that was actually stored, not the local pre-generated id.
+	node.ID = created.ID
 
 	// Create edge from goal to intent
 	goalNode, err := a.GraphClient.GetNode(ctx, node.Data["goal_id"].(string))
@@ -536,7 +574,7 @@ func (a *Agent) storeIntent(ctx context.Context, node *core.Node) error {
 		return fmt.Errorf("goal node not found")
 	}
 
-	_, err = a.GraphClient.CreateEdge(ctx, goalNode.ID, node.ID, string(core.EdgeTypeContains), map[string]interface{}{
+	_, err = a.GraphClient.CreateEdge(ctx, goalNode.ID, created.ID, string(core.EdgeTypeContains), map[string]interface{}{
 		"relationship": "goal_to_intent",
 	})
 	if err != nil {
@@ -566,33 +604,71 @@ func (a *Agent) notifyWorkers(ctx context.Context, intents []*core.Intent) {
 
 // checkCompletedIntents checks for completed intents and updates goal status
 func (a *Agent) checkCompletedIntents(ctx context.Context) {
-	for _, intent := range a.activeIntents {
-		if intent.Status == string(core.IntentStatusCompleted) {
-			// Notify chat
-			a.notifyChat(ctx, intent, "completed")
-
-			// Check if this completes the goal
-			a.checkGoalCompletion(ctx, intent.GoalID)
-		}
+	// Re-check every goal we are tracking against the graph. A goal closes
+	// when all of its intents have finished, regardless of the (stale)
+	// in-memory intent statuses that the old code relied on.
+	for goalID := range a.activeGoals {
+		a.checkGoalCompletion(ctx, goalID)
 	}
 }
 
 // checkGoalCompletion checks if a goal is complete and updates its status
 func (a *Agent) checkGoalCompletion(ctx context.Context, goalID string) {
-	if goal, exists := a.activeGoals[goalID]; exists {
-		if a.isGoalComplete(ctx, goal) {
-			goal.Status = "completed"
-			a.activeGoals[goalID] = goal
+	goal, exists := a.activeGoals[goalID]
+	if !exists {
+		return
+	}
 
-			// Update goal in graph
-			a.updateGoalStatus(ctx, goal)
+	status := a.resolveGoal(ctx, goal)
+	if status == "" {
+		return // work still in flight
+	}
 
-			// Notify chat
-			a.notifyChat(ctx, goal, "goal_completed")
+	goal.Status = status
+	goal.UpdatedAt = time.Now()
+	if err := a.updateGoalStatus(ctx, goal); err != nil {
+		a.Logger.WithError(err).WithField("goal_id", goalID).Warn("Failed to write goal status")
+		return
+	}
 
-			a.Logger.WithField("goal_id", goalID).Info("Goal completed")
+	// Stop tracking it so we don't re-resolve it every cycle.
+	delete(a.activeGoals, goalID)
+
+	a.notifyChat(ctx, goal, "goal_"+status)
+	a.Logger.WithFields(logrus.Fields{"goal_id": goalID, "status": status}).Info("Goal resolved")
+}
+
+// resolveGoal reads a goal's intents from the graph and returns the terminal
+// status it should take: "completed" when every intent finished cleanly,
+// "failed" when all intents are terminal but at least one failed, or "" when
+// work remains (or the goal has no intents yet).
+func (a *Agent) resolveGoal(ctx context.Context, goal *core.Goal) string {
+	nodes, err := a.GraphClient.QueryNodes(ctx, map[string]interface{}{
+		"type":    string(core.NodeTypeIntent),
+		"goal_id": goal.ID,
+	}, 1000, 0)
+	if err != nil {
+		a.Logger.WithError(err).WithField("goal_id", goal.ID).Warn("Failed to read goal intents")
+		return ""
+	}
+	if len(nodes) == 0 {
+		return "" // no intents yet
+	}
+
+	anyFailed := false
+	for _, n := range nodes {
+		switch extractString(n.Data, "status") {
+		case string(core.IntentStatusCompleted), "skipped":
+		case string(core.IntentStatusFailed):
+			anyFailed = true
+		default:
+			return "" // at least one intent is still running
 		}
 	}
+	if anyFailed {
+		return "failed"
+	}
+	return "completed"
 }
 
 // updateGoalStatus updates a goal's status in the knowledge graph

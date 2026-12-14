@@ -484,14 +484,30 @@ func TestStoreIntent(t *testing.T) {
 		t.Error("Expected edge to be created")
 	}
 
-	// Verify edge connects goal to intent
+	// The edge target must be the id the graph actually assigned the
+	// stored intent node, not the local pre-generated "intent-1" (which
+	// was never inserted). Targeting a non-existent id is exactly the
+	// foreign-key bug this asserts against.
+	var storedIntentID string
+	for _, n := range graphClient.Nodes {
+		if n.Type == "intent" {
+			storedIntentID = n.ID
+		}
+	}
+	if storedIntentID == "" {
+		t.Fatal("no intent node was stored")
+	}
+
 	if len(graphClient.Edges) > 0 {
 		edge := graphClient.Edges[0]
 		if edge.SourceID != "goal-1" {
 			t.Errorf("Expected source ID goal-1, got %s", edge.SourceID)
 		}
-		if edge.TargetID != "intent-1" {
-			t.Errorf("Expected target ID intent-1, got %s", edge.TargetID)
+		if edge.TargetID != storedIntentID {
+			t.Errorf("edge target %q does not match stored intent node %q (FK would fail)", edge.TargetID, storedIntentID)
+		}
+		if n, _ := graphClient.GetNode(context.Background(), edge.TargetID); n == nil {
+			t.Errorf("edge target node %q does not exist in the graph", edge.TargetID)
 		}
 		if edge.Type != "contains" {
 			t.Errorf("Expected edge type contains, got %s", edge.Type)
@@ -633,5 +649,63 @@ func TestPlanCreatesIntentsWithoutDeadlock(t *testing.T) {
 	}
 	if intents == 0 {
 		t.Fatal("plan() created no intents for a pending goal")
+	}
+}
+
+// TestPlanCycle_ResolvesGoalWhenIntentsComplete is the regression test for
+// goals stuck at "waiting for the Planner"/PENDING forever: once a goal's
+// intents are all completed in the graph, a planning cycle must flip the
+// goal's own status to completed.
+func TestPlanCycle_ResolvesGoalWhenIntentsComplete(t *testing.T) {
+	graph := &MockGraphClient{
+		Nodes: []*core.Node{
+			{ID: "goal-1", Type: "goal", Data: map[string]interface{}{
+				"title":  "Scan the ODROID",
+				"status": "pending",
+			}},
+			{ID: "intent-1", Type: "intent", Data: map[string]interface{}{
+				"goal_id": "goal-1",
+				"title":   "Vulnerability Scan",
+				"status":  "completed",
+			}},
+		},
+	}
+	agent := NewAgent(graph, &MockLLMClient{}, &Config{})
+
+	if err := agent.plan(context.Background()); err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+
+	// The goal node in the graph must now be completed.
+	var goalStatus string
+	for _, n := range graph.Nodes {
+		if n.ID == "goal-1" {
+			goalStatus, _ = n.Data["status"].(string)
+		}
+	}
+	if goalStatus != "completed" {
+		t.Fatalf("goal status = %q, want completed", goalStatus)
+	}
+}
+
+// TestPlanCycle_GoalStaysOpenWhileIntentRuns guards against closing a goal
+// too early: a still-running intent must leave the goal pending.
+func TestPlanCycle_GoalStaysOpenWhileIntentRuns(t *testing.T) {
+	graph := &MockGraphClient{
+		Nodes: []*core.Node{
+			{ID: "goal-1", Type: "goal", Data: map[string]interface{}{"status": "pending"}},
+			{ID: "intent-1", Type: "intent", Data: map[string]interface{}{
+				"goal_id": "goal-1", "status": "in_progress",
+			}},
+		},
+	}
+	agent := NewAgent(graph, &MockLLMClient{}, &Config{})
+	if err := agent.plan(context.Background()); err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	for _, n := range graph.Nodes {
+		if n.ID == "goal-1" && n.Data["status"] != "pending" {
+			t.Fatalf("goal closed early: status=%v", n.Data["status"])
+		}
 	}
 }
