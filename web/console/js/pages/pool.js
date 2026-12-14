@@ -105,7 +105,7 @@ class CozenPoolPage {
                                placeholder="e.g. Qwen/Qwen2.5-7B-Instruct"
                                oninput="poolField(${i}, 'model', this.value)">
                     </label>
-                    <label>API key from this env var <span class="pool-pref">preferred</span>
+                    <label><span class="pool-label-line">API key from this env var <span class="pool-pref">preferred</span></span>
                         <input class="pool-input" type="text" value="${this.escape(m.api_key_env)}"
                                placeholder="e.g. ANTHROPIC_API_KEY"
                                oninput="poolField(${i}, 'api_key_env', this.value)">

@@ -904,6 +904,10 @@ html, body {
     gap: 1rem;
 }
 
+.pool-model-grid > label > span.pool-pref {
+    margin-top: -0.1rem;
+}
+
 .pool-model-grid label,
 .pool-assignment label {
     display: flex;
@@ -1040,6 +1044,10 @@ html, body {
 
 /* Marks the env-var key field as the one to reach for first. */
 .pool-pref {
+    /* The parent label is a flex column, so without this the badge
+       stretches into a full-width bar. */
+    align-self: flex-start;
+    display: inline-block;
     background: rgba(16, 185, 129, 0.15);
     border-radius: 999px;
     color: var(--success-color);
@@ -1049,4 +1057,12 @@ html, body {
     margin-left: 0.35rem;
     padding: 0.1rem 0.5rem;
     text-transform: uppercase;
+}
+
+/* Keeps a label's text and its badge on one line, so a field with a badge
+   lines up with the fields beside it. */
+.pool-label-line {
+    align-items: center;
+    display: flex;
+    gap: 0.1rem;
 }
