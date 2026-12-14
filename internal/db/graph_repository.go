@@ -31,7 +31,7 @@ func NewGraphRepository(conn *Connection) *GraphRepository {
 //   - nodeType: type of node (asset, credential, vulnerability, etc.)
 //   - data: JSON data to store with the node
 // Returns: pointer to the created node or error
-func (r *GraphRepository) CreateNode(ctx context.Context, nodeType core.NodeType, data map[string]interface{}) (*core.Node, error) {
+func (r *GraphRepository) CreateNode(ctx context.Context, nodeType string, data map[string]interface{}) (*core.Node, error) {
 	if nodeType == "" {
 		return nil, fmt.Errorf("node type cannot be empty")
 	}
@@ -45,7 +45,7 @@ func (r *GraphRepository) CreateNode(ctx context.Context, nodeType core.NodeType
 	var node core.Node
 	var metadata map[string]interface{}
 
-	err := r.conn.Pool.QueryRow(ctx, query, string(nodeType), data).Scan(
+	err := r.conn.Pool.QueryRow(ctx, query, nodeType, data).Scan(
 		&node.ID, &node.Type, &node.Data, &metadata, &node.CreatedAt, &node.UpdatedAt,
 	)
 	if err != nil {
@@ -56,10 +56,15 @@ func (r *GraphRepository) CreateNode(ctx context.Context, nodeType core.NodeType
 	return &node, nil
 }
 
+// CreateNodeWithType creates a new node with a typed node type
+func (r *GraphRepository) CreateNodeWithType(ctx context.Context, nodeType string, data map[string]interface{}) (*core.Node, error) {
+	return r.CreateNode(ctx, string(nodeType), data)
+}
+
 // CreateNodeWithMetadata creates a new node with custom metadata
 func (r *GraphRepository) CreateNodeWithMetadata(
 	ctx context.Context,
-	nodeType core.NodeType,
+	nodeType string,
 	data map[string]interface{},
 	metadata map[string]interface{},
 ) (*core.Node, error) {
@@ -149,8 +154,18 @@ func (r *GraphRepository) GetNodesByIDs(ctx context.Context, ids []string) ([]*c
 	return nodes, nil
 }
 
-// UpdateNode updates an existing node's data and metadata
+// UpdateNode updates an existing node's data (implements GraphClient interface)
 func (r *GraphRepository) UpdateNode(
+	ctx context.Context,
+	id string,
+	data map[string]interface{},
+) (*core.Node, error) {
+	// Call UpdateNodeWithMetadata with empty metadata
+	return r.UpdateNodeWithMetadata(ctx, id, data, map[string]interface{}{})
+}
+
+// UpdateNodeWithMetadata updates an existing node's data and metadata
+func (r *GraphRepository) UpdateNodeWithMetadata(
 	ctx context.Context,
 	id string,
 	data map[string]interface{},
@@ -265,7 +280,7 @@ func (r *GraphRepository) QueryNodes(
 // QueryNodesByType retrieves all nodes of a specific type
 func (r *GraphRepository) QueryNodesByType(
 	ctx context.Context,
-	nodeType core.NodeType,
+	nodeType string,
 	limit, offset int,
 ) ([]*core.Node, error) {
 	query := `
@@ -366,7 +381,7 @@ func (r *GraphRepository) SearchNodesByText(
 func (r *GraphRepository) CreateEdge(
 	ctx context.Context,
 	sourceID, targetID string,
-	edgeType core.EdgeType,
+	edgeType string,
 	properties map[string]interface{},
 ) (*core.Edge, error) {
 	if sourceID == "" || targetID == "" {
@@ -377,7 +392,7 @@ func (r *GraphRepository) CreateEdge(
 	}
 
 	// Check if edge already exists
-	exists, err := r.edgeExists(ctx, sourceID, targetID, edgeType)
+	exists, err := r.edgeExists(ctx, sourceID, targetID, core.EdgeType(edgeType))
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +407,7 @@ func (r *GraphRepository) CreateEdge(
 	`
 
 	var edge core.Edge
-	err = r.conn.Pool.QueryRow(ctx, query, sourceID, targetID, string(edgeType), properties).Scan(
+	err = r.conn.Pool.QueryRow(ctx, query, sourceID, targetID, edgeType, properties).Scan(
 		&edge.ID, &edge.SourceID, &edge.TargetID, &edge.Type, &edge.Properties, &edge.CreatedAt,
 	)
 	if err != nil {
@@ -454,7 +469,7 @@ func (r *GraphRepository) GetEdge(ctx context.Context, id string) (*core.Edge, e
 func (r *GraphRepository) GetEdgesBySource(
 	ctx context.Context,
 	sourceID string,
-	edgeType *core.EdgeType,
+	edgeType *string,
 ) ([]*core.Edge, error) {
 	query := `
 		SELECT id, source_uuid, target_uuid, type, properties, created_at
@@ -466,7 +481,7 @@ func (r *GraphRepository) GetEdgesBySource(
 
 	if edgeType != nil {
 		query += ` AND type = $2`
-		args = append(args, string(*edgeType))
+		args = append(args, *edgeType)
 	}
 
 	rows, err := r.conn.Pool.Query(ctx, query, args...)
@@ -491,7 +506,7 @@ func (r *GraphRepository) GetEdgesBySource(
 func (r *GraphRepository) GetEdgesByTarget(
 	ctx context.Context,
 	targetID string,
-	edgeType *core.EdgeType,
+	edgeType *string,
 ) ([]*core.Edge, error) {
 	query := `
 		SELECT id, source_uuid, target_uuid, type, properties, created_at
@@ -503,7 +518,7 @@ func (r *GraphRepository) GetEdgesByTarget(
 
 	if edgeType != nil {
 		query += ` AND type = $2`
-		args = append(args, string(*edgeType))
+		args = append(args, *edgeType)
 	}
 
 	rows, err := r.conn.Pool.Query(ctx, query, args...)
@@ -538,6 +553,59 @@ func (r *GraphRepository) GetEdgesBetween(
 	rows, err := r.conn.Pool.Query(ctx, query, sourceID, targetID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query edges between nodes: %w", err)
+	}
+	defer rows.Close()
+
+	var edges []*core.Edge
+	for rows.Next() {
+		var edge core.Edge
+		if err := rows.Scan(&edge.ID, &edge.SourceID, &edge.TargetID, &edge.Type, &edge.Properties, &edge.CreatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan edge: %w", err)
+		}
+		edges = append(edges, &edge)
+	}
+
+	return edges, nil
+}
+
+// QueryEdges queries edges based on source, target, and type
+// This implements the GraphClient interface
+func (r *GraphRepository) QueryEdges(
+	ctx context.Context,
+	sourceID, targetID string,
+	edgeType *string,
+) ([]*core.Edge, error) {
+	// If both source and target are specified, get edges between them
+	if sourceID != "" && targetID != "" {
+		return r.GetEdgesBetween(ctx, sourceID, targetID)
+	}
+
+	// If only source is specified, get edges from source
+	if sourceID != "" && targetID == "" {
+		return r.GetEdgesBySource(ctx, sourceID, edgeType)
+	}
+
+	// If only target is specified, get edges to target
+	if sourceID == "" && targetID != "" {
+		return r.GetEdgesByTarget(ctx, targetID, edgeType)
+	}
+
+	// If neither is specified, return all edges (with optional type filter)
+	query := `SELECT id, source_uuid, target_uuid, type, properties, created_at FROM edges`
+	var args []interface{}
+	argNum := 1
+
+	if edgeType != nil {
+		query += fmt.Sprintf(` WHERE type = $%d`, argNum)
+		args = append(args, *edgeType)
+		argNum++
+	}
+
+	query += fmt.Sprintf(` ORDER BY created_at DESC`)
+
+	rows, err := r.conn.Pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query edges: %w", err)
 	}
 	defer rows.Close()
 
@@ -590,7 +658,7 @@ func (r *GraphRepository) GetNeighbors(
 	ctx context.Context,
 	nodeID string,
 	direction string, // "in", "out", or "both"
-	edgeType *core.EdgeType,
+	edgeType *string,
 ) ([]*core.Node, error) {
 	var neighborIDs []string
 
@@ -632,8 +700,11 @@ func (r *GraphRepository) GetRelatedNodes(
 	var neighborIDs []string
 
 	for _, relType := range relationshipTypes {
+		// Convert core.EdgeType to string
+		relTypeStr := string(relType)
+		
 		// Get nodes where current node is source
-		edges, err := r.GetEdgesBySource(ctx, nodeID, &relType)
+		edges, err := r.GetEdgesBySource(ctx, nodeID, &relTypeStr)
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +713,7 @@ func (r *GraphRepository) GetRelatedNodes(
 		}
 
 		// Get nodes where current node is target
-		edges, err = r.GetEdgesByTarget(ctx, nodeID, &relType)
+		edges, err = r.GetEdgesByTarget(ctx, nodeID, &relTypeStr)
 		if err != nil {
 			return nil, err
 		}
@@ -845,7 +916,7 @@ func (r *GraphRepository) CreateNodesInTransaction(
 }
 
 // DeleteAllNodesOfType deletes all nodes of a specific type
-func (r *GraphRepository) DeleteAllNodesOfType(ctx context.Context, nodeType core.NodeType) (int64, error) {
+func (r *GraphRepository) DeleteAllNodesOfType(ctx context.Context, nodeType string) (int64, error) {
 	// First, get all node IDs of this type
 	query := `SELECT id FROM nodes WHERE type = $1`
 	rows, err := r.conn.Pool.Query(ctx, query, string(nodeType))
