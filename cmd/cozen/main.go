@@ -229,6 +229,14 @@ func main() {
 	if _, err := os.Stat(consoleDir); err == nil {
 		// Serve static files
 		router.PathPrefix("/console/").Handler(noCache(http.StripPrefix("/console/", http.FileServer(http.Dir(consoleDir)))))
+
+		// Browsers ask for /favicon.ico on their own, outside /console/.
+		// Serve the console's SVG icon there so it is not a 404 in the log.
+		router.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/svg+xml")
+			http.ServeFile(w, r, consoleDir+"/favicon.svg")
+		}).Methods("GET")
+
 		logrus.Info("Web console enabled at /console/")
 	} else {
 		logrus.Warn("Web console directory not found, disabling web interface")
