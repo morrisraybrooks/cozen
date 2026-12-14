@@ -17,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/morrisraybrooks/cozen/internal/agent/chat"
+	"github.com/morrisraybrooks/cozen/internal/api/middleware"
 	"github.com/morrisraybrooks/cozen/internal/agent/core"
 	"github.com/morrisraybrooks/cozen/internal/agent/goals"
 	"github.com/morrisraybrooks/cozen/internal/agent/planner"
@@ -277,6 +278,22 @@ func main() {
 			"worker_count": config.Agents.WorkerCount,
 			"max_intents":  config.Agents.MaxIntents,
 		},
+	})
+
+	// Add CORS middleware to the router (must be before RegisterRoutes)
+	corsConfig := middleware.DefaultCORSConfig()
+	router.Use(middleware.CORMiddleware(corsConfig))
+	
+	// Add a catch-all handler for OPTIONS requests
+	// This ensures CORS preflight requests work for all routes
+	router.Methods("OPTIONS").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The CORS middleware should have already handled this
+		// But if we get here, it means the route wasn't matched
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Requested-With, Accept")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	api.RegisterRoutes(router, apiHandler)

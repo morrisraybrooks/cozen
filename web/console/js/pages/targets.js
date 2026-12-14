@@ -20,6 +20,7 @@ class CozenTargetsPage {
         const targetType = document.getElementById('goalTargetType').value;
         const scope = document.getElementById('goalScope').value.trim();
         const authorized = document.getElementById('goalAuthorized').checked;
+        const launchBtn = document.querySelector('.target-actions .btn-primary');
 
         if (!title) {
             this.setStatus('Give it something to do.', 'error');
@@ -34,7 +35,13 @@ class CozenTargetsPage {
             return;
         }
 
+        // Show loading on button
         this.setStatus('Launching...', '');
+        if (launchBtn) {
+            launchBtn.classList.add('loading');
+            launchBtn.disabled = true;
+        }
+        
         try {
             await this.api.createGoal({
                 title: title,
@@ -51,6 +58,11 @@ class CozenTargetsPage {
             this.refresh();
         } catch (error) {
             this.setStatus(error.message, 'error');
+        } finally {
+            if (launchBtn) {
+                launchBtn.classList.remove('loading');
+                launchBtn.disabled = false;
+            }
         }
     }
 
@@ -62,9 +74,16 @@ class CozenTargetsPage {
 
     async refresh() {
         const host = document.getElementById('goalsList');
+        const refreshBtn = document.querySelector('.target-form-card .btn-secondary');
         if (!host) {
             return;
         }
+        
+        if (refreshBtn) {
+            refreshBtn.classList.add('loading');
+            refreshBtn.disabled = true;
+        }
+        
         try {
             const data = await this.api.listGoals();
             const goals = (data && data.goals) || [];
@@ -76,6 +95,12 @@ class CozenTargetsPage {
                 const progress = g.intents > 0
                     ? `${g.completed}/${g.intents} done` + (g.failed ? `, ${g.failed} failed` : '')
                     : 'waiting for the Planner';
+                
+                // Add progress bar for in-progress goals
+                const progressBar = g.status === 'in_progress' && g.intents > 0
+                    ? `<div class="progress-container"><div class="progress-bar" style="width: ${Math.round((g.completed / g.intents) * 100)}%"></div></div>`
+                    : '';
+                    
                 return `
                 <div class="goal-row">
                     <div class="goal-main">
@@ -87,11 +112,17 @@ class CozenTargetsPage {
                         <span class="goal-progress">${this.escape(progress)}</span>
                         <span class="goal-time">${this.escape(g.created_at)}</span>
                     </div>
+                    ${progressBar}
                 </div>`;
             }).join('');
         } catch (error) {
             host.innerHTML = '<p class="goals-empty">Could not load targets: ' +
                 this.escape(error.message) + '</p>';
+        } finally {
+            if (refreshBtn) {
+                refreshBtn.classList.remove('loading');
+                refreshBtn.disabled = false;
+            }
         }
     }
 }

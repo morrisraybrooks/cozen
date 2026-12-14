@@ -238,12 +238,17 @@ class CozenPoolPage {
     async testModel(index) {
         const model = this.config.models[index];
         const out = document.getElementById('poolTest' + index);
+        const testBtn = document.querySelector(`.pool-model[data-index="${index}"] .btn:first-of-type`);
         if (!model || !out) {
             return;
         }
 
         out.textContent = 'Testing...';
         out.className = 'pool-test-result';
+        if (testBtn) {
+            testBtn.classList.add('loading');
+            testBtn.disabled = true;
+        }
         try {
             const result = await this.api.testLLMModel(model);
             if (result.ok) {
@@ -256,11 +261,21 @@ class CozenPoolPage {
         } catch (error) {
             out.textContent = 'No answer: ' + error.message;
             out.className = 'pool-test-result error';
+        } finally {
+            if (testBtn) {
+                testBtn.classList.remove('loading');
+                testBtn.disabled = false;
+            }
         }
     }
 
     async save() {
+        const saveBtn = document.querySelector('.pool-actions .btn-primary');
         this.setStatus('Saving...', '');
+        if (saveBtn) {
+            saveBtn.classList.add('loading');
+            saveBtn.disabled = true;
+        }
         try {
             const data = await this.api.saveLLMPool(this.config);
             this.config = data.config;
@@ -271,6 +286,11 @@ class CozenPoolPage {
             this.setStatus('Saved. Agents use it on their next request.', 'ok');
         } catch (error) {
             this.setStatus(error.message, 'error');
+        } finally {
+            if (saveBtn) {
+                saveBtn.classList.remove('loading');
+                saveBtn.disabled = false;
+            }
         }
     }
 }

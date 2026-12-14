@@ -128,36 +128,78 @@ if (document.getElementById('page-agents')) {
 // Global functions for HTML onclick
 function startAgent(agentId) {
     if (window.cozenApp) {
+        const card = document.querySelector(`[data-agent-id="${agentId}"]`);
+        const startBtn = card ? card.querySelector('.btn-primary') : null;
+        if (startBtn) {
+            window.cozenApp.showButtonLoading(startBtn, 'Starting...');
+            startBtn.disabled = true;
+        }
         window.cozenApp.api.startAgent(agentId).then(() => {
             window.cozenApp.showNotification(`Agent ${agentId} started`, 'success');
             if (window.cozenAgentsPage) {
                 window.cozenAgentsPage.refresh();
             }
+            if (startBtn) {
+                window.cozenApp.hideButtonLoading(startBtn);
+                startBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to start agent: ' + error.message, 'error');
+            if (startBtn) {
+                window.cozenApp.hideButtonLoading(startBtn);
+                startBtn.disabled = false;
+            }
         });
     }
 }
 
 function stopAgent(agentId) {
     if (window.cozenApp) {
+        const card = document.querySelector(`[data-agent-id="${agentId}"]`);
+        const stopBtn = card ? card.querySelector('.btn-secondary:nth-of-type(1)') : null;
+        if (stopBtn) {
+            window.cozenApp.showButtonLoading(stopBtn, 'Stopping...');
+            stopBtn.disabled = true;
+        }
         window.cozenApp.api.stopAgent(agentId).then(() => {
             window.cozenApp.showNotification(`Agent ${agentId} stopped`, 'success');
             if (window.cozenAgentsPage) {
                 window.cozenAgentsPage.refresh();
             }
+            if (stopBtn) {
+                window.cozenApp.hideButtonLoading(stopBtn);
+                stopBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to stop agent: ' + error.message, 'error');
+            if (stopBtn) {
+                window.cozenApp.hideButtonLoading(stopBtn);
+                stopBtn.disabled = false;
+            }
         });
     }
 }
 
 function getAgentStatus(agentId) {
     if (window.cozenApp) {
+        const card = document.querySelector(`[data-agent-id="${agentId}"]`);
+        const statusBtn = card ? card.querySelector('.btn-secondary:nth-of-type(2)') : null;
+        if (statusBtn) {
+            window.cozenApp.showButtonLoading(statusBtn, 'Checking...');
+            statusBtn.disabled = true;
+        }
         window.cozenApp.api.getAgentStatus(agentId).then(status => {
             window.cozenApp.showNotification(`Agent ${agentId} status: ${status.status}`, 'info');
+            if (statusBtn) {
+                window.cozenApp.hideButtonLoading(statusBtn);
+                statusBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to get agent status: ' + error.message, 'error');
+            if (statusBtn) {
+                window.cozenApp.hideButtonLoading(statusBtn);
+                statusBtn.disabled = false;
+            }
         });
     }
 }

@@ -96,14 +96,22 @@ class CozenAPI {
     // Run a fetch with the token attached. A 401 means the token expired or
     // was rejected, so drop it, log in again and retry the call exactly once.
     async authedFetch(url, options = {}, retry = true) {
-        await this.authReady.catch(() => {});
+        // Wait for auth to be ready - if it fails, throw so caller knows
+        const authOk = await this.ensureAuthReady();
+        if (!authOk) {
+            throw new Error('Authentication failed - cannot make API requests');
+        }
+        
         let response = await fetch(url, Object.assign({}, options, {
             headers: this.authHeaders(options.headers),
         }));
         if (response.status === 401 && retry) {
             this.setToken(null);
             this.authReady = this.ensureAuth();
-            await this.authReady;
+            const retryAuthOk = await this.ensureAuthReady();
+            if (!retryAuthOk) {
+                throw new Error('Re-authentication failed');
+            }
             response = await fetch(url, Object.assign({}, options, {
                 headers: this.authHeaders(options.headers),
             }));
@@ -121,6 +129,18 @@ class CozenAPI {
             url += '?token=' + encodeURIComponent(this.token);
         }
         return url;
+    }
+
+    // Check if authentication is ready and valid
+    async ensureAuthReady() {
+        try {
+            await this.authReady;
+            return true;
+        } catch (error) {
+            console.error('Authentication failed:', error);
+            this.dispatchEvent('auth_error', { error: error.message });
+            return false;
+        }
     }
 
     // Initialize WebSocket connection

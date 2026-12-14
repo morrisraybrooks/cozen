@@ -121,7 +121,7 @@ func NewHandlerWithOrchestrator(proxyServer *proxy.Server, orchestrator *core.Ag
 
 // RegisterRoutes registers all API routes
 func RegisterRoutes(router *mux.Router, h *Handler) {
-	// Create auth middleware
+	// Create middleware
 	authMiddleware := middleware.AuthMiddleware(h.AuthConfig)
 	adminMiddleware := middleware.AdminMiddleware
 	roleMiddleware := middleware.RoleMiddleware

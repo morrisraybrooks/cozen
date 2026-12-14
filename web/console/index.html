@@ -438,6 +438,14 @@
         </footer>
     </div>
 
+    <!-- Global Loading Overlay -->
+    <div class="loading-overlay" id="globalLoading">
+        <div class="loading-content">
+            <div class="loading-spinner loading-spinner-lg spinner"></div>
+            <p>Loading Cozen...</p>
+        </div>
+    </div>
+
     <!-- api.js first: it creates window.cozenAPI, and websocket.js reads
          that at parse time (app.js and the page scripts can come after,
          since they build on DOMContentLoaded or guard on an element). -->
