@@ -271,3 +271,72 @@ func TestUnsetAPIKeyEnvYieldsNoKey(t *testing.T) {
 		t.Errorf("resolveAPIKey = %q, want empty", got)
 	}
 }
+
+// Mistral and some other OpenAI-compatible providers send the assistant's
+// content as an array of typed blocks rather than a plain string.
+func TestContentArrayIsRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":[
+			{"type":"text","text":"first "},
+			{"type":"text","text":"second"}]}}]}`))
+	}))
+	defer server.Close()
+
+	pool := NewPool(Config{Models: []ModelSpec{{
+		Name: "blocks", Kind: KindOpenAI, BaseURL: server.URL, Model: "m", Enabled: true,
+	}}})
+
+	resp, err := pool.ClientFor("chat").SendRequest(context.Background(),
+		core.LLMRequest{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("SendRequest: %v", err)
+	}
+	if resp.Content != "first second" {
+		t.Errorf("Content = %q, want the blocks joined", resp.Content)
+	}
+}
+
+// The plain-string form must keep working.
+func TestContentStringStillWorks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":"plain"}}]}`))
+	}))
+	defer server.Close()
+
+	pool := NewPool(Config{Models: []ModelSpec{{
+		Name: "plain", Kind: KindOpenAI, BaseURL: server.URL, Model: "m", Enabled: true,
+	}}})
+
+	resp, err := pool.ClientFor("chat").SendRequest(context.Background(),
+		core.LLMRequest{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("SendRequest: %v", err)
+	}
+	if resp.Content != "plain" {
+		t.Errorf("Content = %q", resp.Content)
+	}
+}
+
+// A tool-call-only reply carries null content; that is not an error.
+func TestNullContentIsNotAnError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":null},"text":"fallback"}]}`))
+	}))
+	defer server.Close()
+
+	pool := NewPool(Config{Models: []ModelSpec{{
+		Name: "nullc", Kind: KindOpenAI, BaseURL: server.URL, Model: "m", Enabled: true,
+	}}})
+
+	resp, err := pool.ClientFor("chat").SendRequest(context.Background(),
+		core.LLMRequest{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("SendRequest: %v", err)
+	}
+	if resp.Content != "fallback" {
+		t.Errorf("Content = %q, want the text fallback", resp.Content)
+	}
+}
