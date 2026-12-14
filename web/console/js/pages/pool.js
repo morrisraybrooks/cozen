@@ -105,9 +105,14 @@ class CozenPoolPage {
                                placeholder="e.g. Qwen/Qwen2.5-7B-Instruct"
                                oninput="poolField(${i}, 'model', this.value)">
                     </label>
-                    <label>API key
+                    <label>API key from this env var <span class="pool-pref">preferred</span>
+                        <input class="pool-input" type="text" value="${this.escape(m.api_key_env)}"
+                               placeholder="e.g. ANTHROPIC_API_KEY"
+                               oninput="poolField(${i}, 'api_key_env', this.value)">
+                    </label>
+                    <label>API key, typed in
                         <input class="pool-input" type="password" value="${this.escape(m.api_key)}"
-                               placeholder="blank if the pod needs none"
+                               placeholder="${m.api_key_env ? 'not used: the env var wins' : 'blank if the pod needs none'}"
                                oninput="poolField(${i}, 'api_key', this.value)">
                     </label>
                     <label>API style
@@ -203,6 +208,7 @@ class CozenPoolPage {
             kind: 'openai',
             base_url: '',
             model: '',
+            api_key_env: '',
             api_key: '',
             priority: (this.config.models.length + 1) * 10,
             cooldown_seconds: 0,

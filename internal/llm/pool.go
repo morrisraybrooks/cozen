@@ -4,6 +4,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +39,12 @@ type ModelSpec struct {
 	// APIKey authenticates to the endpoint. A self-hosted pod often needs
 	// none; send any non-empty placeholder if the server insists.
 	APIKey string `json:"api_key" yaml:"api_key"`
+
+	// APIKeyEnv names an environment variable to read the key from at
+	// request time. Prefer it to APIKey: the secret then lives wherever
+	// the operator already keeps it, never in this file and never in the
+	// console. When both are set, APIKeyEnv wins.
+	APIKeyEnv string `json:"api_key_env" yaml:"api_key_env"`
 	// Priority orders candidates. Lower is tried first.
 	Priority int `json:"priority" yaml:"priority"`
 	// Enabled lets an entry stay configured but unused.
@@ -45,6 +52,20 @@ type ModelSpec struct {
 	// CooldownSeconds is how long to skip this entry after a failure.
 	// Zero means use the pool default.
 	CooldownSeconds int `json:"cooldown_seconds" yaml:"cooldown_seconds"`
+}
+
+// resolveAPIKey returns the key to authenticate with.
+//
+// It reads the environment at call time rather than at load time, so the
+// key is never copied into the pool file or sent to the console. An
+// APIKeyEnv naming an unset variable yields an empty key, and the request
+// goes out unauthenticated: a self-hosted pod often wants exactly that,
+// and a hosted provider answers with a clear 401.
+func (m ModelSpec) resolveAPIKey() string {
+	if m.APIKeyEnv != "" {
+		return strings.TrimSpace(os.Getenv(m.APIKeyEnv))
+	}
+	return m.APIKey
 }
 
 // Health is the live state of one entry.

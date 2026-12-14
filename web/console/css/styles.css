@@ -1037,3 +1037,16 @@ html, body {
         grid-template-columns: 1fr;
     }
 }
+
+/* Marks the env-var key field as the one to reach for first. */
+.pool-pref {
+    background: rgba(16, 185, 129, 0.15);
+    border-radius: 999px;
+    color: var(--success-color);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    margin-left: 0.35rem;
+    padding: 0.1rem 0.5rem;
+    text-transform: uppercase;
+}

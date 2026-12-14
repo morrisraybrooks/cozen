@@ -3,6 +3,8 @@ package llm
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -223,5 +225,49 @@ func TestValidateRejectsBadConfigs(t *testing.T) {
 	}
 	if err := ok.Validate(); err != nil {
 		t.Errorf("valid config rejected: %v", err)
+	}
+}
+
+// A key named by an environment variable must reach the endpoint.
+func TestAPIKeyComesFromTheEnvironment(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":"hi"}}]}`))
+	}))
+	defer server.Close()
+
+	t.Setenv("COZEN_TEST_KEY_FROM_ENV", "sk-from-the-environment")
+
+	pool := NewPool(Config{Models: []ModelSpec{{
+		Name: "env-keyed", Kind: KindOpenAI, BaseURL: server.URL,
+		Model: "m", APIKeyEnv: "COZEN_TEST_KEY_FROM_ENV", Enabled: true,
+	}}})
+
+	_, err := pool.ClientFor("worker").SendRequest(context.Background(), core.LLMRequest{Prompt: "hello"})
+	if err != nil {
+		t.Fatalf("SendRequest: %v", err)
+	}
+	if gotAuth != "Bearer sk-from-the-environment" {
+		t.Errorf("Authorization = %q, want the key read from the environment", gotAuth)
+	}
+}
+
+// The env var wins, so a stale typed-in key cannot override a rotated one.
+func TestAPIKeyEnvWinsOverTypedKey(t *testing.T) {
+	t.Setenv("COZEN_TEST_KEY_WINS", "sk-env")
+	m := ModelSpec{APIKey: "sk-typed-in", APIKeyEnv: "COZEN_TEST_KEY_WINS"}
+	if got := m.resolveAPIKey(); got != "sk-env" {
+		t.Errorf("resolveAPIKey = %q, want the environment value", got)
+	}
+}
+
+// An unset variable must not fall back to the typed-in key: that would
+// silently use a stale secret the operator thought they had replaced.
+func TestUnsetAPIKeyEnvYieldsNoKey(t *testing.T) {
+	m := ModelSpec{APIKey: "sk-typed-in", APIKeyEnv: "COZEN_TEST_KEY_DEFINITELY_UNSET"}
+	if got := m.resolveAPIKey(); got != "" {
+		t.Errorf("resolveAPIKey = %q, want empty", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -143,5 +144,36 @@ func TestGetPoolListsRoles(t *testing.T) {
 	}
 	if len(body.Roles) != 6 {
 		t.Errorf("roles = %v, want all six agent roles", body.Roles)
+	}
+}
+
+// A key held in the environment must never be serialised anywhere: not to
+// the browser, and not into the saved pool file.
+func TestEnvKeyNeverLeavesTheServer(t *testing.T) {
+	t.Setenv("COZEN_TEST_SECRET_ENV", "sk-live-never-show-this")
+
+	h, router := testLLMHandler(t)
+	do(t, router, "PUT", "/api/llm/pool", llm.Config{
+		Models: []llm.ModelSpec{{
+			Name: "anthropic", Kind: llm.KindAnthropic,
+			BaseURL: "https://api.anthropic.com/v1", Model: "claude",
+			APIKeyEnv: "COZEN_TEST_SECRET_ENV", Enabled: true,
+		}},
+	})
+
+	rec := do(t, router, "GET", "/api/llm/pool", nil)
+	if strings.Contains(rec.Body.String(), "sk-live-never-show-this") {
+		t.Fatal("the environment key reached the browser")
+	}
+	if !strings.Contains(rec.Body.String(), "COZEN_TEST_SECRET_ENV") {
+		t.Error("the variable name should be shown; only its value is secret")
+	}
+
+	raw, err := os.ReadFile(h.store.Path())
+	if err != nil {
+		t.Fatalf("read saved pool: %v", err)
+	}
+	if strings.Contains(string(raw), "sk-live-never-show-this") {
+		t.Fatal("the environment key was written to the pool file")
 	}
 }

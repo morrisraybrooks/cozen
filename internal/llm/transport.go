@@ -82,8 +82,8 @@ func sendOpenAICompatible(ctx context.Context, m ModelSpec, req core.LLMRequest)
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if m.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+m.APIKey)
+	if key := m.resolveAPIKey(); key != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
 
 	resp, err := poolHTTPClient.Do(httpReq)
@@ -180,8 +180,8 @@ func sendAnthropic(ctx context.Context, m ModelSpec, req core.LLMRequest) (*core
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	if m.APIKey != "" {
-		httpReq.Header.Set("x-api-key", m.APIKey)
+	if key := m.resolveAPIKey(); key != "" {
+		httpReq.Header.Set("x-api-key", key)
 	}
 
 	resp, err := poolHTTPClient.Do(httpReq)
