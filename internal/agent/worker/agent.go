@@ -23,9 +23,9 @@ import (
 // Agent implements the Worker Agent for Cozen
 type Agent struct {
 	*core.BaseAgent
-	config    *Config
-	workerID  int
-	mu        sync.RWMutex
+	config   *Config
+	workerID int
+	mu       sync.RWMutex
 	// Current task tracking
 	currentIntent *core.Intent
 	currentTask   *core.Task
@@ -62,7 +62,7 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 	if config == nil {
 		config = &Config{}
 	}
-	
+
 	// Apply defaults for zero/empty values
 	if config.WorkerID < 0 {
 		config.WorkerID = 0
@@ -80,12 +80,12 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 	agent := &Agent{
 		BaseAgent: core.NewBaseAgent(core.AgentTypeWorker, graphClient, llmClient, map[string]interface{}{
 			"worker_id":     config.WorkerID,
-			"work_dir":       config.WorkDir,
-			"tool_timeouts":  config.ToolTimeouts,
+			"work_dir":      config.WorkDir,
+			"tool_timeouts": config.ToolTimeouts,
 		}),
-		config:    config,
-		workerID:  config.WorkerID,
-		isBusy:     false,
+		config:   config,
+		workerID: config.WorkerID,
+		isBusy:   false,
 	}
 
 	// Ensure work directory exists
@@ -145,7 +145,7 @@ func (a *Agent) processIntents(ctx context.Context, stopChan <-chan struct{}) {
 						// Notify planner of failure
 						a.notifyPlanner(ctx, intent, core.MessageTypeIntentFailed)
 					}
-					
+
 					// Mark as not busy
 					a.mu.Lock()
 					a.currentIntent = nil
@@ -171,34 +171,42 @@ func (a *Agent) Stop(ctx context.Context) error {
 
 // ClaimIntent tries to claim an available intent
 func (a *Agent) ClaimIntent(ctx context.Context) (*core.Intent, error) {
-	// Query for pending intents
+	// Query for pending intents.
+	//
+	// The filter does NOT include assigned_worker: a nil value there
+	// becomes `data->>'assigned_worker' = NULL` in SQL, which matches no
+	// row, so no worker ever claimed anything. Instead we fetch pending
+	// intents and pick the first one still unassigned.
 	filters := map[string]interface{}{
-		"type":    "intent",
-		"status":  string(core.IntentStatusPending),
-		"assigned_worker": nil,
+		"type":   "intent",
+		"status": string(core.IntentStatusPending),
 	}
-	
+
 	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 10, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query intents: %w", err)
 	}
 
-	if len(nodes) == 0 {
-		return nil, nil // No available intents
+	var intentNode *core.Node
+	for _, n := range nodes {
+		if assigned, _ := n.Data["assigned_worker"].(string); assigned == "" {
+			intentNode = n
+			break
+		}
 	}
-
-	// Claim the first intent
-	intentNode := nodes[0]
+	if intentNode == nil {
+		return nil, nil // No unclaimed intents
+	}
 	intent := &core.Intent{
-		ID:           intentNode.ID,
-		GoalID:       extractString(intentNode.Data, "goal_id"),
-		Title:        extractString(intentNode.Data, "title"),
-		Description:  extractString(intentNode.Data, "description"),
-		Priority:     extractInt(intentNode.Data, "priority"),
-		Status:       string(core.IntentStatusAssigned),
-		Parameters:   extractMap(intentNode.Data, "parameters"),
-		CreatedAt:    intentNode.CreatedAt,
-		UpdatedAt:    time.Now(),
+		ID:             intentNode.ID,
+		GoalID:         extractString(intentNode.Data, "goal_id"),
+		Title:          extractString(intentNode.Data, "title"),
+		Description:    extractString(intentNode.Data, "description"),
+		Priority:       extractInt(intentNode.Data, "priority"),
+		Status:         string(core.IntentStatusAssigned),
+		Parameters:     extractMap(intentNode.Data, "parameters"),
+		CreatedAt:      intentNode.CreatedAt,
+		UpdatedAt:      time.Now(),
 		AssignedWorker: fmt.Sprintf("worker-%d", a.workerID),
 	}
 
@@ -291,17 +299,17 @@ func (a *Agent) createTaskFromIntent(intent *core.Intent) (*core.Task, error) {
 
 	// Create task
 	task := &core.Task{
-		ID:        uuid.New().String(),
-		IntentID:  intent.ID,
-		AgentID:   fmt.Sprintf("worker-%d", a.workerID),
-		Type:      intentType,
-		Priority:  intent.Priority,
-		Status:    string(core.TaskStatusInProgress),
+		ID:       uuid.New().String(),
+		IntentID: intent.ID,
+		AgentID:  fmt.Sprintf("worker-%d", a.workerID),
+		Type:     intentType,
+		Priority: intent.Priority,
+		Status:   string(core.TaskStatusInProgress),
 		Payload: map[string]interface{}{
-			"tool":    tool,
-			"command": command,
-			"target":  target,
-			"type":    targetType,
+			"tool":              tool,
+			"command":           command,
+			"target":            target,
+			"type":              targetType,
 			"intent_parameters": intent.Parameters,
 		},
 		CreatedAt: time.Now(),

@@ -275,6 +275,22 @@ class CozenAPI {
         }
     }
 
+    // POST that surfaces the server's own error text, for endpoints that
+    // explain which field is wrong (goals, pool). Plain post() throws that
+    // away.
+    async postWithError(endpoint, data) {
+        const response = await this.authedFetch(this.baseUrl + endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+        });
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error((body && body.error) || `HTTP error! status: ${response.status}`);
+        }
+        return body;
+    }
+
     // PUT request.
     // Unlike post(), this surfaces the server's own error text: the pool
     // endpoint explains exactly which field is wrong, and "HTTP error!
@@ -335,6 +351,15 @@ class CozenAPI {
     // Sanitized server/database settings. Carries no password or key.
     async getSystemConfig() {
         return this.get('/config');
+    }
+
+    // Goals: the front door to the agent pipeline.
+    async createGoal(goal) {
+        return this.postWithError('/goals', goal);
+    }
+
+    async listGoals() {
+        return this.get('/goals');
     }
 
     // Model pool. API keys come back masked, never in plain text.

@@ -22,6 +22,7 @@
                     <a href="#" class="nav-item" data-page="proxy">Proxy</a>
                     <a href="#" class="nav-item" data-page="captures">Captures</a>
                     <a href="#" class="nav-item" data-page="chat">Chat</a>
+                    <a href="#" class="nav-item" data-page="targets">Targets</a>
                     <a href="#" class="nav-item" data-page="settings">Settings</a>
                 </nav>
                 <div class="header-status">
@@ -295,6 +296,56 @@
             </div>
 
             <!-- Settings Page -->
+            <div class="page" id="page-targets">
+                <div class="page-header">
+                    <h1>Targets</h1>
+                    <p class="page-description">Point the harness at something. A target becomes a goal; the Planner breaks it into tasks and the Workers run them.</p>
+                </div>
+
+                <div class="card target-form-card">
+                    <div class="card-header"><h3>New target</h3></div>
+                    <div class="card-body">
+                        <div class="target-grid">
+                            <label>What to do
+                                <input class="pool-input" id="goalTitle" type="text" placeholder="e.g. Scan the lab web server">
+                            </label>
+                            <label>Target
+                                <input class="pool-input" id="goalTarget" type="text" placeholder="e.g. 127.0.0.1  or  example.test">
+                            </label>
+                            <label>Target type
+                                <select class="pool-input" id="goalTargetType">
+                                    <option value="ip">IP address</option>
+                                    <option value="domain">Domain</option>
+                                    <option value="url">URL</option>
+                                </select>
+                            </label>
+                            <label>Scope notes <span class="target-optional">optional</span>
+                                <input class="pool-input" id="goalScope" type="text" placeholder="e.g. only ports 80 and 443">
+                            </label>
+                        </div>
+                        <label class="target-check">
+                            <input type="checkbox" id="goalAuthorized">
+                            I am authorized to test this target.
+                        </label>
+                        <p class="target-warning">The Workers run real security tools against the target. Only submit something you have permission to test.</p>
+                        <div class="target-actions">
+                            <button class="btn btn-primary" onclick="submitGoal()">Launch</button>
+                            <span id="goalStatus" class="pool-status"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <h3>Submitted targets</h3>
+                        <button class="btn btn-secondary btn-sm" onclick="reloadGoals()">Refresh</button>
+                    </div>
+                    <div class="card-body">
+                        <div id="goalsList" class="goals-list"></div>
+                    </div>
+                </div>
+            </div>
+
             <div class="page" id="page-settings">
                 <div class="page-header">
                     <h1>Settings</h1>
@@ -399,5 +450,6 @@
     <script src="/console/js/pages/captures.js"></script>
     <script src="/console/js/pages/chat.js"></script>
     <script src="/console/js/pages/pool.js"></script>
+    <script src="/console/js/pages/targets.js"></script>
 </body>
 </html>

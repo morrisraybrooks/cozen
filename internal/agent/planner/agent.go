@@ -22,9 +22,9 @@ type Agent struct {
 	config *Config
 	mu     sync.RWMutex
 	// Track active goals and intents
-	activeGoals   map[string]*core.Goal    // goal ID -> goal
-	activeIntents map[string]*core.Intent // intent ID -> intent
-	assignedIntents map[string]string     // intent ID -> worker ID
+	activeGoals     map[string]*core.Goal   // goal ID -> goal
+	activeIntents   map[string]*core.Intent // intent ID -> intent
+	assignedIntents map[string]string       // intent ID -> worker ID
 	// Cycle tracking
 	cycleInterval time.Duration
 	lastCycleTime time.Time
@@ -61,7 +61,7 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 	if config == nil {
 		config = &Config{}
 	}
-	
+
 	// Apply defaults for zero values
 	if config.MaxIntentsPerCycle <= 0 {
 		config.MaxIntentsPerCycle = 4
@@ -80,16 +80,16 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 		BaseAgent: core.NewBaseAgent(core.AgentTypePlanner, graphClient, llmClient, map[string]interface{}{
 			"max_intents_per_cycle": config.MaxIntentsPerCycle,
 			"max_active_intents":    config.MaxActiveIntents,
-			"cycle_interval":       config.CycleInterval,
+			"cycle_interval":        config.CycleInterval,
 			"max_retries":           config.MaxRetries,
 		}),
-		config:        config,
-		activeGoals:   make(map[string]*core.Goal),
-		activeIntents: make(map[string]*core.Intent),
+		config:          config,
+		activeGoals:     make(map[string]*core.Goal),
+		activeIntents:   make(map[string]*core.Intent),
 		assignedIntents: make(map[string]string),
-		cycleInterval: config.CycleInterval,
-		lastCycleTime: time.Now(),
-		cycleCount:    0,
+		cycleInterval:   config.CycleInterval,
+		lastCycleTime:   time.Now(),
+		cycleCount:      0,
 	}
 
 	return agent
@@ -169,8 +169,10 @@ func (a *Agent) plan(ctx context.Context) error {
 			continue
 		}
 
-		// Create intents for this goal
-		intents, err := a.CreateIntentsForGoal(ctx, goal)
+		// Create intents for this goal.
+		// plan() already holds a.mu, so it must call the unlocked variant;
+		// the public CreateIntentsForGoal re-locks and would deadlock here.
+		intents, err := a.createIntentsForGoalLocked(ctx, goal)
 		if err != nil {
 			a.Logger.WithError(err).WithField("goal_id", goal.ID).Warn("Failed to create intents")
 			continue
@@ -238,17 +240,17 @@ func (a *Agent) handleIntentCompleted(ctx context.Context, msg core.Message) err
 	if intent, ok := msg.Payload.(*core.Intent); ok {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		
+
 		if _, exists := a.activeIntents[intent.ID]; exists {
 			intent.Status = string(core.IntentStatusCompleted)
 			a.activeIntents[intent.ID] = intent
 			delete(a.assignedIntents, intent.ID)
 			a.Logger.WithField("intent_id", intent.ID).Info("Intent completed")
-			
+
 			// Check if this completes any goals
 			a.checkGoalCompletion(ctx, intent.GoalID)
 		}
-		
+
 		return nil
 	}
 	return fmt.Errorf("invalid intent in message")
@@ -259,24 +261,24 @@ func (a *Agent) handleIntentFailed(ctx context.Context, msg core.Message) error 
 	if intent, ok := msg.Payload.(*core.Intent); ok {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		
+
 		if existing, exists := a.activeIntents[intent.ID]; exists {
 			existing.Status = string(core.IntentStatusFailed)
-			
+
 			// Initialize parameters if needed
 			if existing.Parameters == nil {
 				existing.Parameters = make(map[string]interface{})
 			}
-			
+
 			// Get current retry count
 			retryCount := getRetryCount(existing.Parameters)
-			
+
 			if retryCount < a.config.MaxRetries {
 				// Increment retry count
 				existing.Parameters["retry_count"] = retryCount + 1
 				existing.Status = string(core.IntentStatusPending)
 				a.Logger.WithFields(logrus.Fields{
-					"intent_id":  intent.ID,
+					"intent_id":   intent.ID,
 					"retry_count": retryCount + 1,
 				}).Info("Retrying intent")
 			} else {
@@ -313,7 +315,7 @@ func (a *Agent) LoadPendingGoals(ctx context.Context) ([]*core.Goal, error) {
 	filters := map[string]interface{}{
 		"type": "goal",
 	}
-	
+
 	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query goals: %w", err)
@@ -329,7 +331,7 @@ func (a *Agent) LoadPendingGoals(ctx context.Context) ([]*core.Goal, error) {
 			CreatedAt:   node.CreatedAt,
 			UpdatedAt:   node.UpdatedAt,
 		}
-		
+
 		// Extract scope boundaries from data or metadata
 		if scope, ok := node.Data["scope_boundaries"].(map[string]interface{}); ok {
 			goal.ScopeBoundaries = scope
@@ -359,10 +361,10 @@ func (a *Agent) isGoalComplete(ctx context.Context, goal *core.Goal) bool {
 
 	// Query intents for this goal
 	filters := map[string]interface{}{
-		"type":   "intent",
+		"type":    "intent",
 		"goal_id": goal.ID,
 	}
-	
+
 	nodes, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
 	if err != nil {
 		a.Logger.WithError(err).WithField("goal_id", goal.ID).Warn("Failed to check goal completion")
@@ -388,17 +390,25 @@ func (a *Agent) isGoalComplete(ctx context.Context, goal *core.Goal) bool {
 	return true
 }
 
-// CreateIntentsForGoal creates intents from a goal
+// CreateIntentsForGoal creates intents from a goal. It takes a.mu, so
+// callers that already hold the lock (the planning cycle) must use
+// createIntentsForGoalLocked instead.
 func (a *Agent) CreateIntentsForGoal(ctx context.Context, goal *core.Goal) ([]*core.Intent, error) {
-	// Check if we've reached the intent limit
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.createIntentsForGoalLocked(ctx, goal)
+}
+
+// createIntentsForGoalLocked is CreateIntentsForGoal without locking. The
+// caller MUST hold a.mu.
+//
+// plan() calls this because it already holds the lock for the whole cycle;
+// calling the locking version from there deadlocked the planner the first
+// time a goal was ever submitted (Go mutexes are not reentrant).
+func (a *Agent) createIntentsForGoalLocked(ctx context.Context, goal *core.Goal) ([]*core.Intent, error) {
 	if len(a.activeIntents) >= a.config.MaxActiveIntents {
-		a.mu.Unlock()
 		return nil, fmt.Errorf("max active intents reached")
 	}
-	a.mu.Unlock()
-
-	// Use rule-based intent creation
 	return a.createIntentsRuleBased(ctx, goal)
 }
 
@@ -409,13 +419,13 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 	// Extract target type from scope
 	targetType := extractString(goal.ScopeBoundaries, "target_type")
 	target := extractString(goal.ScopeBoundaries, "target")
-	
+
 	// Create intents based on goal title and target type
 	titleLower := strings.ToLower(goal.Title)
-	
+
 	// Rule 1: Vulnerability scan
 	if strings.Contains(titleLower, "scan") || strings.Contains(titleLower, "vulnerability") {
-		intent := createIntent(goal.ID, "Vulnerability Scan", 
+		intent := createIntent(goal.ID, "Vulnerability Scan",
 			fmt.Sprintf("Perform vulnerability scan on %s", target), 1, target, targetType)
 		intents = append(intents, intent)
 	}
@@ -472,14 +482,14 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 			ID:   intent.ID,
 			Type: string(core.NodeTypeIntent),
 			Data: map[string]interface{}{
-				"goal_id":      intent.GoalID,
-				"title":        intent.Title,
-				"description":  intent.Description,
-				"priority":     intent.Priority,
-				"status":       intent.Status,
-				"parameters":   intent.Parameters,
-				"created_at":   intent.CreatedAt.Format(time.RFC3339),
-				"updated_at":   intent.UpdatedAt.Format(time.RFC3339),
+				"goal_id":     intent.GoalID,
+				"title":       intent.Title,
+				"description": intent.Description,
+				"priority":    intent.Priority,
+				"status":      intent.Status,
+				"parameters":  intent.Parameters,
+				"created_at":  intent.CreatedAt.Format(time.RFC3339),
+				"updated_at":  intent.UpdatedAt.Format(time.RFC3339),
 			},
 		}
 		if err := a.storeIntent(ctx, intentNode); err != nil {
@@ -548,7 +558,7 @@ func (a *Agent) notifyWorkers(ctx context.Context, intents []*core.Intent) {
 		Payload:   intents,
 		Timestamp: time.Now(),
 	}
-	
+
 	if err := a.SendMessage(msg); err != nil {
 		a.Logger.WithError(err).Warn("Failed to notify workers")
 	}
@@ -560,7 +570,7 @@ func (a *Agent) checkCompletedIntents(ctx context.Context) {
 		if intent.Status == string(core.IntentStatusCompleted) {
 			// Notify chat
 			a.notifyChat(ctx, intent, "completed")
-			
+
 			// Check if this completes the goal
 			a.checkGoalCompletion(ctx, intent.GoalID)
 		}
@@ -573,13 +583,13 @@ func (a *Agent) checkGoalCompletion(ctx context.Context, goalID string) {
 		if a.isGoalComplete(ctx, goal) {
 			goal.Status = "completed"
 			a.activeGoals[goalID] = goal
-			
+
 			// Update goal in graph
 			a.updateGoalStatus(ctx, goal)
-			
+
 			// Notify chat
 			a.notifyChat(ctx, goal, "goal_completed")
-			
+
 			a.Logger.WithField("goal_id", goalID).Info("Goal completed")
 		}
 	}
@@ -619,11 +629,11 @@ func (a *Agent) cleanupCompletedIntents() {
 			delete(a.assignedIntents, intent.ID)
 		}
 	}
-	
+
 	for _, intentID := range toRemove {
 		delete(a.activeIntents, intentID)
 	}
-	
+
 	if len(toRemove) > 0 {
 		a.Logger.WithField("count", len(toRemove)).Debug("Cleaned up completed intents")
 	}
@@ -639,7 +649,7 @@ func (a *Agent) notifyChat(ctx context.Context, obj interface{}, status string) 
 		Payload:   map[string]interface{}{"data": obj, "status": status},
 		Timestamp: time.Now(),
 	}
-	
+
 	if err := a.SendMessage(msg); err != nil {
 		a.Logger.WithError(err).Warn("Failed to notify chat")
 	}

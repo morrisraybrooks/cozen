@@ -160,13 +160,13 @@ func TestCreateIntentsRuleBased(t *testing.T) {
 	llmClient := &MockLLMClient{}
 	config := &Config{
 		MaxIntentsPerCycle: 10,
-		MaxActiveIntents:    20,
+		MaxActiveIntents:   20,
 	}
 	agent := NewAgent(graphClient, llmClient, config)
 
 	goals := []*core.Goal{
 		{
-			ID:   "goal-1",
+			ID:    "goal-1",
 			Title: "Perform a vulnerability scan on 192.168.1.1",
 			ScopeBoundaries: map[string]interface{}{
 				"target":      "192.168.1.1",
@@ -174,7 +174,7 @@ func TestCreateIntentsRuleBased(t *testing.T) {
 			},
 		},
 		{
-			ID:   "goal-2",
+			ID:    "goal-2",
 			Title: "Enumerate network services on example.com",
 			ScopeBoundaries: map[string]interface{}{
 				"target":      "example.com",
@@ -182,7 +182,7 @@ func TestCreateIntentsRuleBased(t *testing.T) {
 			},
 		},
 		{
-			ID:   "goal-3",
+			ID:    "goal-3",
 			Title: "Test web application at https://app.example.com",
 			ScopeBoundaries: map[string]interface{}{
 				"target":      "https://app.example.com",
@@ -190,7 +190,7 @@ func TestCreateIntentsRuleBased(t *testing.T) {
 			},
 		},
 		{
-			ID:   "goal-4",
+			ID:    "goal-4",
 			Title: "General security assessment",
 			ScopeBoundaries: map[string]interface{}{
 				"target":      "10.0.0.1",
@@ -200,11 +200,11 @@ func TestCreateIntentsRuleBased(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		goal     *core.Goal
-		wantMin  int  // Minimum number of intents expected
-		wantMax  int  // Maximum number of intents expected
-		checkFn  func([]*core.Intent) bool
+		name    string
+		goal    *core.Goal
+		wantMin int // Minimum number of intents expected
+		wantMax int // Maximum number of intents expected
+		checkFn func([]*core.Intent) bool
 	}{
 		{
 			name:    "vulnerability scan",
@@ -451,7 +451,7 @@ func TestStoreIntent(t *testing.T) {
 		ID:   "goal-1",
 		Type: "goal",
 		Data: map[string]interface{}{
-			"title": "Test Goal",
+			"title":  "Test Goal",
 			"status": "pending",
 		},
 	}
@@ -584,5 +584,54 @@ func TestUpdateGoalStatus(t *testing.T) {
 	updatedNode := graphClient.Nodes[0]
 	if updatedNode.Data["status"] != "completed" {
 		t.Errorf("Expected status completed, got %v", updatedNode.Data["status"])
+	}
+}
+
+// TestPlanCreatesIntentsWithoutDeadlock is a regression test. plan() holds
+// a.mu for the whole cycle and used to call CreateIntentsForGoal, which
+// takes a.mu again. Go mutexes are not reentrant, so the planner deadlocked
+// the first time a goal was ever submitted. This runs plan() with a pending
+// goal under a deadline and fails if it hangs or creates no intents.
+func TestPlanCreatesIntentsWithoutDeadlock(t *testing.T) {
+	graphClient := &MockGraphClient{
+		Nodes: []*core.Node{
+			{
+				ID:   "goal-deadlock",
+				Type: "goal",
+				Data: map[string]interface{}{
+					"title":  "Enumerate services on the lab box",
+					"status": "pending",
+					"scope_boundaries": map[string]interface{}{
+						"target":      "127.0.0.1",
+						"target_type": "ip",
+					},
+				},
+			},
+		},
+	}
+	agent := NewAgent(graphClient, &MockLLMClient{}, &Config{
+		MaxIntentsPerCycle: 10, MaxActiveIntents: 20,
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- agent.plan(context.Background()) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("plan() returned an error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("plan() deadlocked on a pending goal")
+	}
+
+	intents := 0
+	for _, n := range graphClient.Nodes {
+		if n.Type == "intent" {
+			intents++
+		}
+	}
+	if intents == 0 {
+		t.Fatal("plan() created no intents for a pending goal")
 	}
 }

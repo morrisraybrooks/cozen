@@ -266,6 +266,9 @@ class CozenApp {
                 case 'chat':
                     await this.refreshChat();
                     break;
+                case 'targets':
+                    await this.refreshTargets();
+                    break;
                 case 'settings':
                     await this.refreshSettings();
                     break;
@@ -337,6 +340,12 @@ class CozenApp {
     }
 
     // Refresh settings page
+    async refreshTargets() {
+        if (window.cozenTargetsPage) {
+            await window.cozenTargetsPage.refresh();
+        }
+    }
+
     async refreshSettings() {
         const setText = (id, value) => {
             const el = document.getElementById(id);

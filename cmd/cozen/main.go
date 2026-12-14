@@ -258,6 +258,10 @@ func main() {
 	// Serve the model pool to the console's Settings page.
 	apiHandler.SetLLMPool(llmPool, llmPoolStore)
 
+	// The front door to the agent pipeline: submitting a goal here feeds
+	// the Planner, which the Workers then act on.
+	apiHandler.SetGoalStore(graphClient)
+
 	apiHandler.SetSystemInfo(map[string]interface{}{
 		"server": map[string]interface{}{
 			"host": config.Server.Host,

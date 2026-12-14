@@ -30,6 +30,10 @@ type Handler struct {
 	// LLMHandler serves the model pool. It is nil until SetLLMPool is called.
 	LLMHandler *handler.LLMHandler
 
+	// GoalsHandler is the front door to the agent pipeline. Nil until
+	// SetGoalStore is called.
+	GoalsHandler *handler.GoalsHandler
+
 	// SystemInfo is the sanitized configuration shown on the console's
 	// Settings page. main owns the real Config struct, so it fills this in.
 	// Never put the database password or any key in here.
@@ -40,6 +44,12 @@ type Handler struct {
 // RegisterRoutes, or the pool routes are not served.
 func (h *Handler) SetLLMPool(pool *llm.Pool, store *llm.Store) {
 	h.LLMHandler = handler.NewLLMHandler(pool, store)
+}
+
+// SetGoalStore wires goal submission into the API. Call it before
+// RegisterRoutes, or the goal routes are not served.
+func (h *Handler) SetGoalStore(graph core.GraphClient) {
+	h.GoalsHandler = handler.NewGoalsHandler(graph)
 }
 
 // SetSystemInfo sets the sanitized configuration served at /api/config.
@@ -152,6 +162,11 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 	// Model pool: endpoints, per-agent assignment and health.
 	if h.LLMHandler != nil {
 		h.LLMHandler.RegisterRoutes(protectedRouter)
+	}
+
+	// Goals: the front door to the agent pipeline.
+	if h.GoalsHandler != nil {
+		h.GoalsHandler.RegisterRoutes(protectedRouter)
 	}
 
 	// Proxy routes

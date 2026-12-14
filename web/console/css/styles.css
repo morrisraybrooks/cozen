@@ -1066,3 +1066,97 @@ html, body {
     display: flex;
     gap: 0.1rem;
 }
+
+/* ---- Targets page (the agent pipeline front door) ---- */
+
+.target-form-card { margin-bottom: 1.5rem; }
+
+.target-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+    gap: 1rem;
+    margin-bottom: 1rem;
+}
+
+.target-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+}
+
+.target-optional {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+}
+
+.target-check {
+    align-items: center;
+    color: var(--text-primary);
+    display: flex;
+    font-size: 1.1rem;
+    gap: 0.6rem;
+    margin: 0.5rem 0;
+}
+
+.target-check input {
+    width: 1.3rem;
+    height: 1.3rem;
+}
+
+.target-warning {
+    color: var(--warning-color);
+    font-size: 0.95rem;
+    margin: 0 0 1rem 0;
+}
+
+.target-actions {
+    align-items: center;
+    display: flex;
+    gap: 1rem;
+}
+
+.goals-list { display: flex; flex-direction: column; gap: 0.6rem; }
+
+.goals-empty { color: var(--text-secondary); font-size: 1.05rem; }
+
+.goal-row {
+    align-items: center;
+    background: var(--background-color);
+    border: 1px solid var(--card-border);
+    border-radius: 8px;
+    display: flex;
+    gap: 1rem;
+    justify-content: space-between;
+    padding: 0.9rem 1.1rem;
+    flex-wrap: wrap;
+}
+
+.goal-main { display: flex; flex-direction: column; gap: 0.2rem; }
+
+.goal-title { color: var(--text-primary); font-size: 1.15rem; font-weight: 600; }
+
+.goal-target {
+    color: var(--text-secondary);
+    font-family: var(--font-mono, monospace);
+    font-size: 0.95rem;
+}
+
+.goal-meta { align-items: center; display: flex; gap: 1rem; flex-wrap: wrap; }
+
+.goal-badge {
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    padding: 0.2rem 0.7rem;
+    text-transform: uppercase;
+}
+
+.goal-badge.status-pending { background: rgba(100,116,139,0.2); color: var(--text-muted); }
+.goal-badge.status-in_progress { background: rgba(59,130,246,0.18); color: var(--primary-light, #60a5fa); }
+.goal-badge.status-completed { background: rgba(16,185,129,0.15); color: var(--success-color); }
+.goal-badge.status-failed { background: rgba(239,68,68,0.15); color: var(--danger-color); }
+
+.goal-progress { color: var(--text-secondary); font-size: 0.95rem; }
+.goal-time { color: var(--text-muted); font-size: 0.9rem; }
