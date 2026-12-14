@@ -60,11 +60,18 @@ type Input struct {
 // NewAgent creates a new Goals Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			MaxDescriptionLength: 5000,
-			DefaultScope:        map[string]interface{}{"allow_all": true},
-			DefaultRules:         map[string]interface{}{"timeout": 3600},
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero/empty values
+	if config.MaxDescriptionLength <= 0 {
+		config.MaxDescriptionLength = 5000
+	}
+	if config.DefaultScope == nil {
+		config.DefaultScope = map[string]interface{}{"allow_all": true}
+	}
+	if config.DefaultRules == nil {
+		config.DefaultRules = map[string]interface{}{"timeout": 3600}
 	}
 
 	agent := &Agent{
