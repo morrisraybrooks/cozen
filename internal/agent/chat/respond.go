@@ -29,12 +29,14 @@ func (a *Agent) Respond(ctx context.Context, text string) string {
 	case cmd == "help" || cmd == "?" || cmd == "commands":
 		return strings.Join([]string{
 			"Commands I answer from live state:",
-			"  status    - goals, intents, tasks and findings",
-			"  findings  - findings by severity",
-			"  agents    - what the chat agent can see",
-			"  activity  - recent activity",
-			"  help      - this list",
-			"Anything else goes to the language model.",
+			"  scan <target>  - launch a scan, e.g. scan 192.168.0.169",
+			"  status         - goals, intents, tasks and findings",
+			"  findings       - findings by severity",
+			"  agents         - what the chat agent can see",
+			"  activity       - recent activity",
+			"  help           - this list",
+			"Anything else goes to the language model, which can see the",
+			"current findings.",
 		}, "\n")
 
 	case cmd == "status" || cmd == "summary":
@@ -48,6 +50,11 @@ func (a *Agent) Respond(ctx context.Context, text string) string {
 
 	case cmd == "agents":
 		return a.agentsReply()
+	}
+
+	// Let the operator launch a scan straight from chat.
+	if _, _, triggered := parseScanRequest(text); triggered {
+		return a.scanReply(ctx, text)
 	}
 
 	return a.llmReply(ctx, text)
@@ -150,9 +157,18 @@ func (a *Agent) llmReply(ctx context.Context, text string) string {
 		Temperature: a.config.LLMConfig.Temperature,
 		MaxTokens:   a.config.LLMConfig.MaxTokens,
 	}
-	if sys := a.config.LLMConfig.SystemPrompt; sys != "" {
+
+	// Ground the model in the current scan state so it can actually answer
+	// questions about what the harness found, instead of insisting it has no
+	// data. A plain assistant with no context is what produced "I haven't
+	// run a scan against it".
+	system := strings.TrimSpace(a.config.LLMConfig.SystemPrompt)
+	if live := a.buildLiveContext(ctx); live != "" {
+		system = strings.TrimSpace(system + "\n\n" + live)
+	}
+	if system != "" {
 		req.Messages = []core.LLMMessage{
-			{Role: "system", Content: sys},
+			{Role: "system", Content: system},
 			{Role: "user", Content: text},
 		}
 	}
@@ -171,4 +187,34 @@ func (a *Agent) llmReply(ctx context.Context, text string) string {
 		return "The language model returned an empty reply."
 	}
 	return resp.Content
+}
+
+// buildLiveContext summarizes the harness's current scan state for the
+// language model: goal/intent/finding counts and the findings grouped by
+// severity. It lets the model answer "what did you find?" from real data.
+func (a *Agent) buildLiveContext(ctx context.Context) string {
+	var b strings.Builder
+	b.WriteString("Live Cozen state (use this to answer; do not claim you have no data if findings are listed):\n")
+	b.WriteString(a.statusReply(ctx))
+	findings, err := a.GetFindings(ctx, map[string]string{})
+	if err == nil && len(findings) > 0 {
+		b.WriteString("\n\nFindings:\n")
+		const max = 40
+		for i, f := range findings {
+			if i >= max {
+				b.WriteString(fmt.Sprintf("  ...and %d more.\n", len(findings)-max))
+				break
+			}
+			sev := strings.ToLower(string(f.Severity))
+			if sev == "" {
+				sev = "unknown"
+			}
+			assets := ""
+			if len(f.AffectedAssets) > 0 {
+				assets = " [" + strings.Join(f.AffectedAssets, ", ") + "]"
+			}
+			b.WriteString(fmt.Sprintf("  - (%s) %s%s\n", sev, f.Title, assets))
+		}
+	}
+	return b.String()
 }

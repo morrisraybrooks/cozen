@@ -302,63 +302,61 @@ func (a *Agent) AddMessage(ctx context.Context, conversationID, role, content st
 
 // GetSystemSummary returns a summary of the current system state
 func (a *Agent) GetSystemSummary(ctx context.Context) (*Summary, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	// Count from the graph so the summary reflects the whole harness, not
+	// only what this chat agent happened to cache in memory.
+	countByStatus := func(nodeType string) map[string]int {
+		counts := map[string]int{}
+		nodes, err := a.GraphClient.QueryNodes(ctx,
+			map[string]interface{}{"type": nodeType}, 5000, 0)
+		if err != nil {
+			return counts
+		}
+		for _, n := range nodes {
+			counts[extractString(n.Data, "status")]++
+		}
+		return counts
+	}
 
-	// Count goals by status
+	goalCounts := countByStatus(string(core.NodeTypeGoal))
 	activeGoals := 0
-	completedGoals := 0
-	for _, goal := range a.activeGoals {
-		if goal.Status == "completed" {
-			completedGoals++
-		} else {
-			activeGoals++
+	completedGoals := goalCounts["completed"]
+	for status, n := range goalCounts {
+		if status != "completed" && status != "failed" {
+			activeGoals += n
 		}
 	}
 
-	// Count intents by status
-	pendingIntents := 0
-	assignedIntents := 0
-	completedIntents := 0
-	for _, intent := range a.activeIntents {
-		switch intent.Status {
-		case string(core.IntentStatusPending):
-			pendingIntents++
-		case string(core.IntentStatusAssigned):
-			assignedIntents++
-		case string(core.IntentStatusCompleted):
-			completedIntents++
+	intentCounts := countByStatus(string(core.NodeTypeIntent))
+	pendingIntents := intentCounts[string(core.IntentStatusPending)]
+	assignedIntents := intentCounts[string(core.IntentStatusAssigned)]
+	completedIntents := intentCounts[string(core.IntentStatusCompleted)]
+
+	taskCounts := countByStatus(string(core.NodeTypeTask))
+	runningTasks := taskCounts["in_progress"] + taskCounts["pending"] +
+		taskCounts["assigned"] + taskCounts["running"]
+
+	// Count findings by severity (from the graph).
+	criticalFindings, highFindings, mediumFindings, lowFindings := 0, 0, 0, 0
+	totalFindings := 0
+	if findings, err := a.GetFindings(ctx, map[string]string{}); err == nil {
+		totalFindings = len(findings)
+		for _, finding := range findings {
+			switch finding.Severity {
+			case "critical":
+				criticalFindings++
+			case "high":
+				highFindings++
+			case "medium":
+				mediumFindings++
+			case "low", "info":
+				lowFindings++
+			}
 		}
 	}
 
-	// Count tasks
-	runningTasks := 0
-	for _, task := range a.activeTasks {
-		if task.Status == "in_progress" || task.Status == "pending" || task.Status == "assigned" || task.Status == "running" {
-			runningTasks++
-		}
-	}
-
-	// Count findings by severity
-	criticalFindings := 0
-	highFindings := 0
-	mediumFindings := 0
-	lowFindings := 0
-	for _, finding := range a.findings {
-		switch finding.Severity {
-		case "critical":
-			criticalFindings++
-		case "high":
-			highFindings++
-		case "medium":
-			mediumFindings++
-		case "low", "info":
-			lowFindings++
-		}
-	}
-
-	// Get recent activity (last 5 updates)
+	a.mu.RLock()
 	recentActivity := a.getRecentActivity(5)
+	a.mu.RUnlock()
 
 	return &Summary{
 		ActiveGoals:    activeGoals,
@@ -367,7 +365,7 @@ func (a *Agent) GetSystemSummary(ctx context.Context) (*Summary, error) {
 		AssignedIntents: assignedIntents,
 		CompletedIntents: completedIntents,
 		RunningTasks:   runningTasks,
-		TotalFindings:  len(a.findings),
+		TotalFindings:  totalFindings,
 		CriticalFindings: criticalFindings,
 		HighFindings:    highFindings,
 		MediumFindings:  mediumFindings,
@@ -677,12 +675,32 @@ func (a *Agent) broadcastReprioritization(ctx context.Context, reprioritization 
 
 // GetFindings returns findings filtered by severity, type, or target
 func (a *Agent) GetFindings(ctx context.Context, filters map[string]string) ([]*core.Finding, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	// Read findings from the graph, not the in-memory cache: the cache is
+	// only populated by message-bus updates and was empty for scans the
+	// chat agent did not itself track, so "findings" and the model's
+	// grounding showed nothing even while findings existed.
+	nodes, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": string(core.NodeTypeFinding)}, 1000, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	findings := make([]*core.Finding, 0, len(nodes))
+	for _, n := range nodes {
+		findings = append(findings, &core.Finding{
+			ID:             n.ID,
+			Title:          extractString(n.Data, "title"),
+			Severity:       extractString(n.Data, "severity"),
+			Status:         extractString(n.Data, "status"),
+			Category:       extractString(n.Data, "category"),
+			GoalID:         extractString(n.Data, "goal_id"),
+			AffectedAssets: extractStringSlice(n.Data, "affected_assets"),
+		})
+	}
 
 	var result []*core.Finding
 
-	for _, finding := range a.findings {
+	for _, finding := range findings {
 		// Filter by severity
 		if severity, ok := filters["severity"]; ok {
 			if finding.Severity != severity {
@@ -1075,4 +1093,23 @@ func extractMap(data map[string]interface{}, key string) map[string]interface{} 
 		return v
 	}
 	return nil
+}
+
+// extractStringSlice reads a []string from node data, tolerating the
+// []interface{} shape JSONB round-trips produce.
+func extractStringSlice(data map[string]interface{}, key string) []string {
+	switch v := data[key].(type) {
+	case []string:
+		return v
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }

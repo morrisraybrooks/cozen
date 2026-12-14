@@ -322,27 +322,18 @@ func TestGetSystemSummary(t *testing.T) {
 	
 	agent := NewAgent(graphClient, llmClient, nil)
 	
-	// Add some state
-	agent.activeGoals = map[string]*core.Goal{
-		"goal-1": {ID: "goal-1", Title: "Test Goal", Status: "in_progress"},
-		"goal-2": {ID: "goal-2", Title: "Completed Goal", Status: "completed"},
-	}
-	
-	agent.activeIntents = map[string]*core.Intent{
-		"intent-1": {ID: "intent-1", GoalID: "goal-1", Title: "Intent 1", Status: "pending"},
-		"intent-2": {ID: "intent-2", GoalID: "goal-1", Title: "Intent 2", Status: "assigned"},
-		"intent-3": {ID: "intent-3", GoalID: "goal-1", Title: "Intent 3", Status: "completed"},
-	}
-	
-	agent.activeTasks = map[string]*core.Task{
-		"task-1": {ID: "task-1", IntentID: "intent-2", Type: "nmap", Status: "running"},
-	}
-	
-	agent.findings = []*core.Finding{
-		{ID: "finding-1", Title: "Critical Issue", Severity: "critical", Category: "vulnerability"},
-		{ID: "finding-2", Title: "High Issue", Severity: "high", Category: "vulnerability"},
-		{ID: "finding-3", Title: "Medium Issue", Severity: "medium", Category: "vulnerability"},
-		{ID: "finding-4", Title: "Low Issue", Severity: "low", Category: "information"},
+	// State lives in the graph; the summary counts from there.
+	graphClient.Nodes = []*core.Node{
+		{ID: "goal-1", Type: "goal", Data: map[string]interface{}{"title": "Test Goal", "status": "in_progress"}},
+		{ID: "goal-2", Type: "goal", Data: map[string]interface{}{"title": "Completed Goal", "status": "completed"}},
+		{ID: "intent-1", Type: "intent", Data: map[string]interface{}{"goal_id": "goal-1", "status": "pending"}},
+		{ID: "intent-2", Type: "intent", Data: map[string]interface{}{"goal_id": "goal-1", "status": "assigned"}},
+		{ID: "intent-3", Type: "intent", Data: map[string]interface{}{"goal_id": "goal-1", "status": "completed"}},
+		{ID: "task-1", Type: "task", Data: map[string]interface{}{"intent_id": "intent-2", "status": "running"}},
+		{ID: "finding-1", Type: "finding", Data: map[string]interface{}{"title": "Critical Issue", "severity": "critical", "category": "vulnerability"}},
+		{ID: "finding-2", Type: "finding", Data: map[string]interface{}{"title": "High Issue", "severity": "high", "category": "vulnerability"}},
+		{ID: "finding-3", Type: "finding", Data: map[string]interface{}{"title": "Medium Issue", "severity": "medium", "category": "vulnerability"}},
+		{ID: "finding-4", Type: "finding", Data: map[string]interface{}{"title": "Low Issue", "severity": "low", "category": "information"}},
 	}
 	
 	ctx := context.Background()
@@ -585,11 +576,11 @@ func TestGetFindings(t *testing.T) {
 	
 	agent := NewAgent(graphClient, llmClient, nil)
 	
-	// Add findings
-	agent.findings = []*core.Finding{
-		{ID: "finding-1", Title: "Critical Issue", Severity: "critical", Category: "vulnerability", AffectedAssets: []string{"192.168.1.1"}},
-		{ID: "finding-2", Title: "High Issue", Severity: "high", Category: "vulnerability", AffectedAssets: []string{"192.168.1.2"}},
-		{ID: "finding-3", Title: "Medium Issue", Severity: "medium", Category: "information", AffectedAssets: []string{"192.168.1.1"}},
+	// Findings live in the graph now, not an in-memory cache.
+	graphClient.Nodes = []*core.Node{
+		{ID: "finding-1", Type: "finding", Data: map[string]interface{}{"title": "Critical Issue", "severity": "critical", "category": "vulnerability", "affected_assets": []string{"192.168.1.1"}}},
+		{ID: "finding-2", Type: "finding", Data: map[string]interface{}{"title": "High Issue", "severity": "high", "category": "vulnerability", "affected_assets": []string{"192.168.1.2"}}},
+		{ID: "finding-3", Type: "finding", Data: map[string]interface{}{"title": "Medium Issue", "severity": "medium", "category": "information", "affected_assets": []string{"192.168.1.1"}}},
 	}
 	
 	ctx := context.Background()

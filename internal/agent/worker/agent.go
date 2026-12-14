@@ -278,7 +278,11 @@ func (a *Agent) processIntent(ctx context.Context, intent *core.Intent) error {
 	// Execute the task
 	result, err := a.executeTask(ctx, task)
 	if err != nil {
-		// Update intent status to failed
+		// Mark the task failed too, or it stays "in_progress" forever and
+		// shows up as a running task long after it died.
+		if markErr := a.markTaskStatus(ctx, task, core.TaskStatusFailed); markErr != nil {
+			a.Logger.WithError(markErr).Warn("Failed to mark task failed")
+		}
 		if updateErr := a.updateIntentStatus(ctx, intent, core.IntentStatusFailed); updateErr != nil {
 			a.Logger.WithError(updateErr).Warn("Failed to update intent status on failure")
 		}
@@ -746,4 +750,20 @@ func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result 
 			"findings":  stored,
 		}).Info("Recorded findings")
 	}
+}
+
+// markTaskStatus sets a task node's status (used to record failure, so a
+// dead task does not linger as "in_progress").
+func (a *Agent) markTaskStatus(ctx context.Context, task *core.Task, status core.TaskStatus) error {
+	node, err := a.GraphClient.GetNode(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get task node: %w", err)
+	}
+	if node == nil {
+		return fmt.Errorf("task node not found")
+	}
+	node.Data["status"] = string(status)
+	node.Data["updated_at"] = time.Now().Format(time.RFC3339)
+	_, err = a.GraphClient.UpdateNode(ctx, task.ID, node.Data)
+	return err
 }
