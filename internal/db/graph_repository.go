@@ -241,11 +241,13 @@ func (r *GraphRepository) QueryNodes(
 			args = append(args, value)
 			argNum++
 		default:
-			// For JSONB fields, use ->> operator for text comparison
-			// or @> for JSON containment
-			conditions = append(conditions, fmt.Sprintf("data->>'%s' = $%d", key, argNum))
-			args = append(args, value)
-			argNum++
+			// JSONB field comparison. The key is bound as a parameter, not
+			// pasted into the SQL: it used to be interpolated with %s, so a
+			// filter key such as  x' = '' OR '1' = '1  rewrote the WHERE
+			// clause. Postgres accepts a parameter on the right of ->>.
+			conditions = append(conditions, fmt.Sprintf("data->>($%d::text) = $%d", argNum, argNum+1))
+			args = append(args, key, value)
+			argNum += 2
 		}
 	}
 
