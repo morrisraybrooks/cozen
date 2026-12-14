@@ -12,6 +12,9 @@ class CozenApp {
     init() {
         console.log('Initializing Cozen Console...');
         
+        // Show loading overlay
+        this.showLoading('Loading Cozen Console...');
+        
         // Setup page navigation
         this.setupNavigation();
         
@@ -19,7 +22,10 @@ class CozenApp {
         this.setupWebSocketHandlers();
         
         // Load initial data
-        this.loadInitialData();
+        this.loadInitialData().finally(() => {
+            // Hide loading overlay when initial data is loaded
+            this.hideLoading();
+        });
         
         // Setup periodic updates
         this.setupPeriodicUpdates();
@@ -69,33 +75,80 @@ class CozenApp {
 
     // Load initial data for all pages
     async loadInitialData() {
+        const loadingOverlay = document.getElementById('globalLoading');
+        const steps = [
+            { name: 'Proxy status', fn: () => this.api.getProxyStatus() },
+            { name: 'Proxy config', fn: () => this.api.getProxyConfig() },
+            { name: 'Proxy stats', fn: () => this.api.getProxyStats() },
+            { name: 'Agents', fn: () => this.api.getAgents() },
+            { name: 'Captures', fn: () => this.api.getCaptures() },
+            { name: 'Sessions', fn: () => this.api.getSessions() }
+        ];
+        
+        let completed = 0;
+        const total = steps.length;
+        
+        // Update loading message with progress
+        const updateProgress = () => {
+            completed++;
+            if (loadingOverlay) {
+                const msgEl = loadingOverlay.querySelector('p');
+                if (msgEl) {
+                    const percent = Math.round((completed / total) * 100);
+                    msgEl.textContent = `Loading ${steps[Math.min(completed-1, steps.length-1)].name}... (${completed}/${total})`;
+                }
+            }
+        };
+        
         try {
             // Load proxy status
-            const proxyStatus = await this.api.getProxyStatus();
+            const proxyStatus = await steps[0].fn();
             this.updateProxyStatus(proxyStatus);
+            updateProgress();
             
             // Load proxy config
-            const proxyConfig = await this.api.getProxyConfig();
+            const proxyConfig = await steps[1].fn();
             this.updateProxyConfig(proxyConfig);
+            updateProgress();
             
             // Load proxy stats
-            const proxyStats = await this.api.getProxyStats();
+            const proxyStats = await steps[2].fn();
             this.updateProxyStats(proxyStats);
+            updateProgress();
             
             // Load agents
-            const agents = await this.api.getAgents();
+            const agents = await steps[3].fn();
             this.updateAgents(agents);
+            updateProgress();
             
             // Load captures
-            const captures = await this.api.getCaptures();
+            const captures = await steps[4].fn();
             this.updateCaptures(captures);
+            updateProgress();
             
             // Load sessions
-            const sessions = await this.api.getSessions();
+            const sessions = await steps[5].fn();
             this.updateSessions(sessions);
+            updateProgress();
         } catch (error) {
             console.error('Failed to load initial data:', error);
-            this.showNotification('Error loading initial data', 'error');
+            const errorMsg = error.message || String(error);
+            // Check for authentication errors
+            if (errorMsg.includes('Authentication') || errorMsg.includes('Unauthorized') || errorMsg.includes('401')) {
+                this.showNotification('Authentication failed. Please check your credentials and refresh the page.', 'error');
+                // Update UI to show offline/auth failed state
+                document.querySelectorAll('.status-dot').forEach(el => {
+                    el.classList.remove('online', 'offline');
+                    el.classList.add('offline');
+                });
+                document.querySelectorAll('.status-value').forEach(el => {
+                    if (el.textContent.includes('Stopped') || el.textContent.includes('Offline')) {
+                        el.textContent = 'Authentication required';
+                    }
+                });
+            } else {
+                this.showNotification('Error loading initial data: ' + errorMsg, 'error');
+            }
         }
     }
 
@@ -627,44 +680,138 @@ class CozenApp {
             document.head.appendChild(style);
         }
     }
+
+    // Show global loading overlay
+    showLoading(message = 'Loading...') {
+        const overlay = document.getElementById('globalLoading');
+        if (overlay) {
+            const msgEl = overlay.querySelector('p');
+            if (msgEl) msgEl.textContent = message;
+            overlay.classList.add('active');
+        }
+    }
+
+    // Hide global loading overlay
+    hideLoading() {
+        const overlay = document.getElementById('globalLoading');
+        if (overlay) {
+            overlay.classList.remove('active');
+        }
+    }
+
+    // Show loading on a button
+    showButtonLoading(button, message = 'Loading...') {
+        if (!button) return;
+        button.classList.add('loading');
+        const originalText = button.textContent || button.innerText;
+        button.dataset.originalText = originalText;
+    }
+
+    // Hide loading on a button
+    hideButtonLoading(button) {
+        if (!button) return;
+        button.classList.remove('loading');
+        if (button.dataset.originalText) {
+            button.textContent = button.dataset.originalText;
+            delete button.dataset.originalText;
+        }
+    }
+
+    // Show loading on a card/element
+    showElementLoading(element) {
+        if (element) {
+            element.classList.add('loading');
+        }
+    }
+
+    // Hide loading on a card/element
+    hideElementLoading(element) {
+        if (element) {
+            element.classList.remove('loading');
+        }
+    }
 }
 
 // Global functions for HTML onclick handlers
 function startProxy() {
     if (window.cozenApp) {
+        const btn = document.getElementById('startProxyBtn');
+        if (btn) {
+            window.cozenApp.showButtonLoading(btn, 'Starting...');
+            btn.disabled = true;
+        }
         window.cozenApp.api.startProxy().then(() => {
             window.cozenApp.showNotification('Proxy started', 'success');
             window.cozenApp.refreshDashboard();
+            if (btn) {
+                window.cozenApp.hideButtonLoading(btn);
+                btn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to start proxy: ' + error.message, 'error');
+            if (btn) {
+                window.cozenApp.hideButtonLoading(btn);
+                btn.disabled = false;
+            }
         });
     }
 }
 
 function stopProxy() {
     if (window.cozenApp) {
+        const btn = document.getElementById('stopProxyBtn');
+        if (btn) {
+            window.cozenApp.showButtonLoading(btn, 'Stopping...');
+            btn.disabled = true;
+        }
         window.cozenApp.api.stopProxy().then(() => {
             window.cozenApp.showNotification('Proxy stopped', 'success');
             window.cozenApp.refreshDashboard();
+            if (btn) {
+                window.cozenApp.hideButtonLoading(btn);
+                btn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to stop proxy: ' + error.message, 'error');
+            if (btn) {
+                window.cozenApp.hideButtonLoading(btn);
+                btn.disabled = false;
+            }
         });
     }
 }
 
 function restartProxy() {
     if (window.cozenApp) {
+        const restartBtn = document.querySelector('.action-buttons button:nth-child(3)');
+        if (restartBtn && restartBtn.textContent.includes('Restart')) {
+            window.cozenApp.showButtonLoading(restartBtn, 'Restarting...');
+            restartBtn.disabled = true;
+        }
         window.cozenApp.api.restartProxy().then(() => {
             window.cozenApp.showNotification('Proxy restarting...', 'success');
             setTimeout(() => window.cozenApp.refreshDashboard(), 1000);
+            if (restartBtn) {
+                window.cozenApp.hideButtonLoading(restartBtn);
+                restartBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to restart proxy: ' + error.message, 'error');
+            if (restartBtn) {
+                window.cozenApp.hideButtonLoading(restartBtn);
+                restartBtn.disabled = false;
+            }
         });
     }
 }
 
 function downloadCACert() {
     if (window.cozenApp) {
+        const downloadBtn = document.querySelector('.ca-info .btn-primary');
+        if (downloadBtn) {
+            window.cozenApp.showButtonLoading(downloadBtn, 'Downloading...');
+            downloadBtn.disabled = true;
+        }
         window.cozenApp.api.getCACert().then(cert => {
             const blob = new Blob([cert], { type: 'application/x-pem-file' });
             const url = URL.createObjectURL(blob);
@@ -676,14 +823,28 @@ function downloadCACert() {
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
             window.cozenApp.showNotification('CA certificate downloaded', 'success');
+            if (downloadBtn) {
+                window.cozenApp.hideButtonLoading(downloadBtn);
+                downloadBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Failed to download CA certificate: ' + error.message, 'error');
+            if (downloadBtn) {
+                window.cozenApp.hideButtonLoading(downloadBtn);
+                downloadBtn.disabled = false;
+            }
         });
     }
 }
 
 function searchCaptures() {
     if (window.cozenApp) {
+        const searchBtn = document.querySelector('.search-bar .btn-primary');
+        if (searchBtn) {
+            window.cozenApp.showButtonLoading(searchBtn, 'Searching...');
+            searchBtn.disabled = true;
+        }
+        
         const query = document.getElementById('captureSearch').value;
         const filter = document.getElementById('captureFilter').value;
         
@@ -694,8 +855,16 @@ function searchCaptures() {
         
         window.cozenApp.api.searchCaptures(filters).then(captures => {
             window.cozenApp.updateCaptures(captures);
+            if (searchBtn) {
+                window.cozenApp.hideButtonLoading(searchBtn);
+                searchBtn.disabled = false;
+            }
         }).catch(error => {
             window.cozenApp.showNotification('Search failed: ' + error.message, 'error');
+            if (searchBtn) {
+                window.cozenApp.hideButtonLoading(searchBtn);
+                searchBtn.disabled = false;
+            }
         });
     }
 }
@@ -710,12 +879,25 @@ function clearCaptureSearch() {
 
 function clearAllCaptures() {
     if (window.cozenApp) {
+        const clearBtn = document.querySelector('.action-bar .btn-danger');
         if (confirm('Are you sure you want to clear all captures?')) {
+            if (clearBtn) {
+                window.cozenApp.showButtonLoading(clearBtn, 'Clearing...');
+                clearBtn.disabled = true;
+            }
             window.cozenApp.api.clearCaptures().then(() => {
                 window.cozenApp.showNotification('All captures cleared', 'success');
                 window.cozenApp.refreshCaptures();
+                if (clearBtn) {
+                    window.cozenApp.hideButtonLoading(clearBtn);
+                    clearBtn.disabled = false;
+                }
             }).catch(error => {
                 window.cozenApp.showNotification('Failed to clear captures: ' + error.message, 'error');
+                if (clearBtn) {
+                    window.cozenApp.hideButtonLoading(clearBtn);
+                    clearBtn.disabled = false;
+                }
             });
         }
     }
