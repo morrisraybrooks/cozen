@@ -34,6 +34,9 @@ type Handler struct {
 	// SetGoalStore is called.
 	GoalsHandler *handler.GoalsHandler
 
+	// ReportsHandler serves compiled reports. Nil until SetGoalStore.
+	ReportsHandler *handler.ReportsHandler
+
 	// SystemInfo is the sanitized configuration shown on the console's
 	// Settings page. main owns the real Config struct, so it fills this in.
 	// Never put the database password or any key in here.
@@ -50,6 +53,7 @@ func (h *Handler) SetLLMPool(pool *llm.Pool, store *llm.Store) {
 // RegisterRoutes, or the goal routes are not served.
 func (h *Handler) SetGoalStore(graph core.GraphClient) {
 	h.GoalsHandler = handler.NewGoalsHandler(graph)
+	h.ReportsHandler = handler.NewReportsHandler(graph)
 }
 
 // SetSystemInfo sets the sanitized configuration served at /api/config.
@@ -165,6 +169,9 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 	}
 
 	// Goals: the front door to the agent pipeline.
+	if h.ReportsHandler != nil {
+		h.ReportsHandler.RegisterRoutes(protectedRouter)
+	}
 	if h.GoalsHandler != nil {
 		h.GoalsHandler.RegisterRoutes(protectedRouter)
 	}

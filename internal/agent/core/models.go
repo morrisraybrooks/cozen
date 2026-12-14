@@ -183,6 +183,7 @@ type Finding struct {
 	Description     string       `json:"description,omitempty"`
 	Recommendation  string       `json:"recommendation,omitempty"`
 	ProofOfConcept  string       `json:"proof_of_concept,omitempty"`
+	GoalID          string       `json:"goal_id,omitempty"`
 	AffectedAssets  []string     `json:"affected_assets,omitempty"`
 	CVEIDs          []string     `json:"cve_ids,omitempty"`
 	DiscoveredBy    string       `json:"discovered_by,omitempty"`

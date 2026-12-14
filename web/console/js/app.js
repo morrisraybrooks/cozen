@@ -322,6 +322,9 @@ class CozenApp {
                 case 'targets':
                     await this.refreshTargets();
                     break;
+                case 'reports':
+                    await this.refreshReports();
+                    break;
                 case 'settings':
                     await this.refreshSettings();
                     break;
@@ -396,6 +399,12 @@ class CozenApp {
     async refreshTargets() {
         if (window.cozenTargetsPage) {
             await window.cozenTargetsPage.refresh();
+        }
+    }
+
+    async refreshReports() {
+        if (window.cozenReportsPage) {
+            await window.cozenReportsPage.refresh();
         }
     }
 

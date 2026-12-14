@@ -56,6 +56,11 @@ func (m *MockGraphClient) QueryNodes(ctx context.Context, filters map[string]int
 				continue
 			}
 		}
+		if goalID, ok := filters["goal_id"].(string); ok {
+			if n.Data["goal_id"] != goalID {
+				continue
+			}
+		}
 		result = append(result, n)
 	}
 	return result, nil
@@ -170,6 +175,7 @@ func TestGenerateReport(t *testing.T) {
 			"affected_assets": []string{"192.168.1.1"},
 			"cve_ids":         []string{"CVE-2021-1234"},
 			"status":          "confirmed",
+			"goal_id":       "goal-1",
 			"discovered_by":   "goal-1",
 			"discovered_at":   time.Now().Add(-1 * time.Hour).Format(time.RFC3339),
 		},
@@ -189,6 +195,7 @@ func TestGenerateReport(t *testing.T) {
 			"affected_assets": []string{"192.168.1.2"},
 			"cve_ids":         []string{"CVE-2021-5678"},
 			"status":          "confirmed",
+			"goal_id":       "goal-1",
 			"discovered_by":   "goal-1",
 			"discovered_at":   time.Now().Add(-30 * time.Minute).Format(time.RFC3339),
 		},
@@ -205,6 +212,7 @@ func TestGenerateReport(t *testing.T) {
 			"category":    "information_disclosure",
 			"description": "Server version disclosed",
 			"status":      "unconfirmed",
+			"goal_id":       "goal-1",
 			"discovered_by": "goal-1",
 			"discovered_at": time.Now().Add(-15 * time.Minute).Format(time.RFC3339),
 		},
@@ -1229,5 +1237,63 @@ func TestSeverityWeight(t *testing.T) {
 	
 	if report.Findings[2].Severity != "low" {
 		t.Errorf("Expected third finding to be low, got %s", report.Findings[2].Severity)
+	}
+}
+
+// TestGenerateReportsForCompletedGoals covers the autoreporter: a completed
+// goal with findings gets exactly one report, and a second pass does not
+// create a duplicate.
+func TestGenerateReportsForCompletedGoals(t *testing.T) {
+	graph := &MockGraphClient{Nodes: []*core.Node{
+		{ID: "goal-1", Type: "goal", Data: map[string]interface{}{
+			"title": "Scan the ODROID", "status": "completed",
+		}},
+		{ID: "f1", Type: "finding", Data: map[string]interface{}{
+			"title": "Open port 22/tcp (ssh)", "severity": "info",
+			"category": "open-port", "goal_id": "goal-1", "status": "open",
+			"discovered_at": time.Now().Format(time.RFC3339),
+		}},
+		{ID: "f2", Type: "finding", Data: map[string]interface{}{
+			"title": "Vulnerability: http-vuln", "severity": "high",
+			"category": "vulnerability", "goal_id": "goal-1", "status": "open",
+			"cve_ids": []string{"CVE-2017-5638"},
+			"discovered_at": time.Now().Format(time.RFC3339),
+		}},
+	}}
+	agent := NewAgent(graph, &MockLLMClient{}, &Config{OutputDir: t.TempDir()})
+
+	agent.generateReportsForCompletedGoals(context.Background())
+
+	count := func() int {
+		n := 0
+		for _, nd := range graph.Nodes {
+			if nd.Type == "report" && nd.Data["goal_id"] == "goal-1" {
+				n++
+			}
+		}
+		return n
+	}
+	if count() != 1 {
+		t.Fatalf("expected 1 report after first pass, got %d", count())
+	}
+
+	// Second pass must not duplicate.
+	agent.generateReportsForCompletedGoals(context.Background())
+	if count() != 1 {
+		t.Fatalf("expected still 1 report after second pass, got %d", count())
+	}
+
+	// The report must carry the findings it compiled.
+	var report *core.Node
+	for _, nd := range graph.Nodes {
+		if nd.Type == "report" {
+			report = nd
+		}
+	}
+	if report == nil {
+		t.Fatal("no report node stored")
+	}
+	if tf := report.Data["total_findings"]; tf != 2 {
+		t.Fatalf("report total_findings = %v, want 2", tf)
 	}
 }

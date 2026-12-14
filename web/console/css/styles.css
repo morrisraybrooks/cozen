@@ -1310,3 +1310,40 @@ html, body {
 .pulse {
     animation: pulse 2s ease-in-out infinite;
 }
+
+/* Reports page: findings and severity badges (big, high-contrast). */
+.report-row { cursor: pointer; }
+.report-row:hover { background: rgba(255,255,255,0.04); }
+.findings-list { display: flex; flex-direction: column; gap: 12px; }
+.report-summary { font-size: 1.05rem; line-height: 1.5; margin: 0 0 16px; opacity: 0.9; }
+.finding-row {
+    padding: 14px 16px;
+    border-radius: 8px;
+    background: rgba(255,255,255,0.03);
+    border-left: 6px solid #6b7280;
+}
+.finding-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.finding-title { font-size: 1.15rem; font-weight: 600; }
+.finding-desc { margin-top: 8px; font-size: 1rem; line-height: 1.5; white-space: pre-wrap; opacity: 0.85; }
+.finding-assets, .finding-cves { margin-top: 6px; font-size: 0.95rem; opacity: 0.8; }
+.finding-cves { font-weight: 600; }
+.sev {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #0b0f17;
+}
+.sev-critical { background: #ef4444; color: #fff; }
+.sev-high     { background: #f97316; }
+.sev-medium   { background: #eab308; }
+.sev-low      { background: #38bdf8; }
+.sev-info     { background: #94a3b8; }
+.sevbar-critical { border-left-color: #ef4444; }
+.sevbar-high     { border-left-color: #f97316; }
+.sevbar-medium   { border-left-color: #eab308; }
+.sevbar-low      { border-left-color: #38bdf8; }
+.sevbar-info     { border-left-color: #94a3b8; }

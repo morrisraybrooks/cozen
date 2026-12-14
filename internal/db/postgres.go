@@ -346,6 +346,18 @@ func RunMigrations(conn *Connection, cfg DatabaseConfig) error {
 			`,
 			down: `DROP TABLE IF EXISTS findings; DROP TYPE IF EXISTS finding_status; DROP TYPE IF EXISTS severity;`,
 		},
+		{
+			// The Reporter stores compiled reports as nodes of type
+			// 'report', but that value was missing from the node_type enum,
+			// so every CreateNode for a report failed and the dedup check
+			// (which queries type='report') errored out, producing a new
+			// duplicate report every cycle. Add the value. Safe in a
+			// transaction on PG12+ because the enum predates this tx and the
+			// value is not used within it.
+			version: "009_add_report_node_type",
+			up:      `ALTER TYPE node_type ADD VALUE IF NOT EXISTS 'report';`,
+			down:    ``, // Postgres cannot drop a single enum value cleanly.
+		},
 	}
 
 	for _, m := range migrations {

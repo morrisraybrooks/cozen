@@ -295,6 +295,10 @@ func (a *Agent) processIntent(ctx context.Context, intent *core.Intent) error {
 		return fmt.Errorf("failed to update task result: %w", err)
 	}
 
+	// Turn the scan output into findings so the Reporter has something to
+	// compile. Best-effort: a parse/store problem must not fail the task.
+	a.recordFindings(ctx, intent, result)
+
 	// Notify planner of completion
 	a.notifyPlanner(ctx, intent, core.MessageTypeIntentCompleted)
 
@@ -694,4 +698,52 @@ func errorToString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// recordFindings parses a tool result into findings and stores each as a
+// node in the graph, tagged with the goal so the Reporter can compile them.
+// It is best-effort and never fails the task.
+func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result *core.ToolResult) {
+	if result == nil || result.Stdout == "" {
+		return
+	}
+	target := extractString(intent.Parameters, "target")
+	worker := fmt.Sprintf("worker-%d", a.workerID)
+
+	var findings []*core.Finding
+	switch result.ToolName {
+	case "nmap":
+		findings = parseNmapFindings(result.Stdout, target, intent.GoalID, worker)
+	default:
+		// Unknown tool: nothing to parse yet.
+		return
+	}
+
+	stored := 0
+	for _, f := range findings {
+		data := map[string]interface{}{
+			"title":           f.Title,
+			"severity":        f.Severity,
+			"status":          f.Status,
+			"category":        f.Category,
+			"description":     f.Description,
+			"goal_id":         f.GoalID,
+			"discovered_by":   f.DiscoveredBy,
+			"affected_assets": f.AffectedAssets,
+			"cve_ids":         f.CVEIDs,
+			"discovered_at":   f.DiscoveredAt.Format(time.RFC3339),
+		}
+		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeFinding), data); err != nil {
+			a.Logger.WithError(err).Warn("Failed to store finding")
+			continue
+		}
+		stored++
+	}
+	if stored > 0 {
+		a.Logger.WithFields(logrus.Fields{
+			"worker_id": a.workerID,
+			"goal_id":   intent.GoalID,
+			"findings":  stored,
+		}).Info("Recorded findings")
+	}
 }

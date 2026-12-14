@@ -4,6 +4,7 @@ package middleware
 import (
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -103,7 +104,7 @@ func handlePreflight(w http.ResponseWriter, r *http.Request, config *CORSConfig)
 	w.Header().Set("Access-Control-Allow-Methods", strings.Join(config.AllowedMethods, ", "))
 	w.Header().Set("Access-Control-Allow-Headers", strings.Join(config.AllowedHeaders, ", "))
 	w.Header().Set("Access-Control-Allow-Credentials", strBool(config.AllowCredentials))
-	w.Header().Set("Access-Control-Max-Age", string(config.MaxAge))
+	w.Header().Set("Access-Control-Max-Age", strconv.Itoa(config.MaxAge))
 	w.Header().Set("Vary", "Origin")
 
 	w.WriteHeader(http.StatusNoContent)

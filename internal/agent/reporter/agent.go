@@ -31,6 +31,7 @@ type Agent struct {
 	intents     []*core.Intent
 	tasks       []*core.Task
 	reports     []*Report
+	reportInterval time.Duration
 	stopListen core.StopSignal
 }
 
@@ -44,6 +45,8 @@ type Config struct {
 	TemplateDir string
 	// LLM configuration for report summarization
 	LLMConfig LLMConfig
+	// ReportInterval is how often to compile reports for finished goals
+	ReportInterval time.Duration
 }
 
 // LLMConfig holds LLM-specific configuration for the Reporter Agent
@@ -143,6 +146,9 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 	if config.TemplateDir == "" {
 		config.TemplateDir = "templates"
 	}
+	if config.ReportInterval <= 0 {
+		config.ReportInterval = 10 * time.Second
+	}
 
 	agent := &Agent{
 		BaseAgent: core.NewBaseAgent(core.AgentTypeReporter, graphClient, llmClient, map[string]interface{}{
@@ -150,7 +156,8 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 			"formats":        config.Formats,
 			"template_dir":   config.TemplateDir,
 		}),
-		config:   config,
+		config:         config,
+		reportInterval: config.ReportInterval,
 		findings: make([]*core.Finding, 0),
 		goals:    make([]*core.Goal, 0),
 		intents:  make([]*core.Intent, 0),
@@ -182,15 +189,25 @@ func (a *Agent) Start(ctx context.Context) error {
 	return a.BaseAgent.Start(ctx)
 }
 
-// listenForFindings listens for new findings to include in reports
+// listenForFindings periodically compiles reports for goals that have
+// finished since the last pass. The old version blocked forever and did
+// nothing, so no report was ever produced.
 func (a *Agent) listenForFindings(ctx context.Context, stopChan <-chan struct{}) {
-	// This would be connected to the message bus in the real implementation
-	// For now, we'll update our state when messages arrive
-	select {
-	case <-ctx.Done():
-		return
-	case <-stopChan:
-		return
+	ticker := time.NewTicker(a.reportInterval)
+	defer ticker.Stop()
+
+	// Do one pass promptly rather than waiting a full interval.
+	a.generateReportsForCompletedGoals(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stopChan:
+			return
+		case <-ticker.C:
+			a.generateReportsForCompletedGoals(ctx)
+		}
 	}
 }
 
@@ -262,6 +279,7 @@ func (a *Agent) loadFindings(ctx context.Context) ([]*core.Finding, error) {
 			AffectedAssets: extractStringSlice(node.Data, "affected_assets"),
 			CVEIDs:         extractStringSlice(node.Data, "cve_ids"),
 			ProofOfConcept: extractString(node.Data, "proof_of_concept"),
+			GoalID:         extractString(node.Data, "goal_id"),
 			DiscoveredBy:   extractString(node.Data, "discovered_by"),
 			DiscoveredAt:   extractTime(node.Data, "discovered_at"),
 			VerifiedAt:     extractTimePtr(node.Data, "verified_at"),
@@ -397,7 +415,7 @@ func (a *Agent) GenerateReport(ctx context.Context, req *ReportRequest) (*Report
 	if req.GoalID != "" {
 		// Filter findings by goal
 		for _, f := range a.findings {
-			if f.DiscoveredBy == req.GoalID {
+			if f.GoalID == req.GoalID {
 				findings = append(findings, f)
 			}
 		}
@@ -457,9 +475,12 @@ func (a *Agent) GenerateReport(ctx context.Context, req *ReportRequest) (*Report
 	// Store report
 	a.reports = append(a.reports, report)
 
-	// Store report in graph
+	// Store report in graph. This must not be swallowed: if the report is
+	// not persisted, the dedup check can never see it and the reporter will
+	// recompile the same goal every cycle (which is exactly what a missing
+	// 'report' enum value once caused).
 	if err := a.storeReport(ctx, report); err != nil {
-		a.Logger.WithError(err).Warn("Failed to store report in graph")
+		return nil, fmt.Errorf("failed to store report: %w", err)
 	}
 
 	// Generate requested formats
@@ -950,10 +971,74 @@ func (a *Agent) storeReport(ctx context.Context, report *Report) error {
 		"high_findings":     report.Statistics.HighFindings,
 		"medium_findings":   report.Statistics.MediumFindings,
 		"low_findings":      report.Statistics.LowFindings,
+		"executive_summary": report.ExecutiveSummary,
+		"recommendations":   report.Recommendations,
 	}
+
+	// Store the findings themselves so the console can show detail, not just
+	// counts.
+	findings := make([]map[string]interface{}, 0, len(report.Findings))
+	for _, f := range report.Findings {
+		findings = append(findings, map[string]interface{}{
+			"title":           f.Title,
+			"severity":        f.Severity,
+			"category":        f.Category,
+			"description":     f.Description,
+			"recommendation":  f.Recommendation,
+			"affected_assets": f.AffectedAssets,
+			"cve_ids":         f.CVEIDs,
+			"status":          f.Status,
+		})
+	}
+	data["findings"] = findings
 
 	_, err := a.GraphClient.CreateNode(ctx, "report", data)
 	return err
+}
+
+// hasReportForGoal reports whether a report node already exists for goalID.
+func (a *Agent) hasReportForGoal(ctx context.Context, goalID string) bool {
+	nodes, err := a.GraphClient.QueryNodes(ctx, map[string]interface{}{
+		"type":    "report",
+		"goal_id": goalID,
+	}, 1, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to check for existing report")
+		return false
+	}
+	return len(nodes) > 0
+}
+
+// generateReportsForCompletedGoals finds completed goals that have no report
+// yet and compiles one for each. This is what "keeps the operator in the
+// loop": as soon as a goal finishes, a report appears.
+func (a *Agent) generateReportsForCompletedGoals(ctx context.Context) {
+	goals, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": string(core.NodeTypeGoal)}, 1000, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to load goals for reporting")
+		return
+	}
+	for _, g := range goals {
+		status := extractString(g.Data, "status")
+		if status != "completed" && status != "failed" {
+			continue
+		}
+		if a.hasReportForGoal(ctx, g.ID) {
+			continue
+		}
+		operator := extractString(g.Data, "operator_id")
+		report, err := a.GenerateReport(ctx, &ReportRequest{GoalID: g.ID, OperatorID: operator})
+		if err != nil {
+			a.Logger.WithError(err).WithField("goal_id", g.ID).Warn("Failed to generate report")
+			continue
+		}
+		a.Logger.WithFields(logrus.Fields{
+			"goal_id":        g.ID,
+			"report_id":      report.ID,
+			"total_findings": report.Statistics.TotalFindings,
+		}).Info("Report generated")
+	}
 }
 
 // ListReports returns a list of all generated reports

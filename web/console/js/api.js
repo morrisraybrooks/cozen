@@ -382,6 +382,14 @@ class CozenAPI {
         return this.get('/goals');
     }
 
+    async listReports() {
+        return this.get('/reports');
+    }
+
+    async getReport(goalID) {
+        return this.get('/reports/' + encodeURIComponent(goalID));
+    }
+
     // Model pool. API keys come back masked, never in plain text.
     async getLLMPool() {
         return this.get('/llm/pool');

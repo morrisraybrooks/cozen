@@ -23,6 +23,7 @@
                     <a href="#" class="nav-item" data-page="captures">Captures</a>
                     <a href="#" class="nav-item" data-page="chat">Chat</a>
                     <a href="#" class="nav-item" data-page="targets">Targets</a>
+                    <a href="#" class="nav-item" data-page="reports">Reports</a>
                     <a href="#" class="nav-item" data-page="settings">Settings</a>
                 </nav>
                 <div class="header-status">
@@ -346,6 +347,30 @@
                 </div>
             </div>
 
+            <div class="page" id="page-reports">
+                <div class="page-header">
+                    <h1>Reports</h1>
+                    <p class="page-description">What the scans found. Each finished target gets a report the Reporter compiles automatically.</p>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <h3>Reports</h3>
+                        <button class="btn btn-secondary btn-sm" onclick="reloadReports()">Refresh</button>
+                    </div>
+                    <div class="card-body">
+                        <div id="reportsList" class="goals-list"></div>
+                    </div>
+                </div>
+
+                <div class="card" id="reportDetailCard" style="display:none;">
+                    <div class="card-header"><h3 id="reportDetailTitle">Findings</h3></div>
+                    <div class="card-body">
+                        <div id="reportDetail" class="findings-list"></div>
+                    </div>
+                </div>
+            </div>
+
             <div class="page" id="page-settings">
                 <div class="page-header">
                     <h1>Settings</h1>
@@ -459,5 +484,6 @@
     <script src="/console/js/pages/chat.js"></script>
     <script src="/console/js/pages/pool.js"></script>
     <script src="/console/js/pages/targets.js"></script>
+    <script src="/console/js/pages/reports.js"></script>
 </body>
 </html>
