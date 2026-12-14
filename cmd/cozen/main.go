@@ -221,6 +221,25 @@ func main() {
 	if err != nil {
 		logrus.Fatalf("Failed to initialize API handler: %v", err)
 	}
+	// Sanitized configuration for the console's Settings page.
+	// Deliberately omits Database.Password and every LLM API key.
+	apiHandler.SetSystemInfo(map[string]interface{}{
+		"server": map[string]interface{}{
+			"host": config.Server.Host,
+			"port": config.Server.Port,
+		},
+		"database": map[string]interface{}{
+			"host":     config.Database.Host,
+			"port":     config.Database.Port,
+			"database": config.Database.Database,
+			"sslmode":  config.Database.SSLMode,
+		},
+		"agents": map[string]interface{}{
+			"worker_count": config.Agents.WorkerCount,
+			"max_intents":  config.Agents.MaxIntents,
+		},
+	})
+
 	api.RegisterRoutes(router, apiHandler)
 
 	// Serve static files from web console

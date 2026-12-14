@@ -59,7 +59,9 @@ type Server struct {
 	captureChan chan Capture
 	captures    []Capture
 	mu          sync.RWMutex
+	store       *captureStore
 	started     bool
+	startedAt   time.Time
 	stopChan    chan struct{}
 	// Certificate Authority for HTTPS MITM
 	certAuth    *CertificateAuthority
@@ -118,10 +120,22 @@ func NewServer(cfg Config) (*Server, error) {
 		requestMap:  make(map[string]*http.Request),
 	}
 
-	// Ensure storage directory exists
-	if cfg.StoragePath != "" {
-		if err := os.MkdirAll(cfg.StoragePath, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create storage directory: %w", err)
+	// Open the capture log and read back what earlier runs captured.
+	// StoragePath used to get only a MkdirAll and was never written to.
+	store, err := newCaptureStore(cfg.StoragePath, s.logger)
+	if err != nil {
+		return nil, err
+	}
+	s.store = store
+
+	if store != nil {
+		previous, err := store.Load(cfg.MaxCaptures)
+		if err != nil {
+			s.logger.WithError(err).Warn("Could not read stored captures")
+		}
+		if len(previous) > 0 {
+			s.captures = previous
+			s.logger.WithField("count", len(previous)).Info("Loaded stored captures")
 		}
 	}
 
@@ -154,12 +168,18 @@ func NewServer(cfg Config) (*Server, error) {
 
 // Start starts the proxy server
 func (s *Server) Start() error {
+	s.mu.Lock()
 	if s.started {
+		s.mu.Unlock()
 		return fmt.Errorf("server already started")
 	}
-
-	startTime = time.Now()
 	s.started = true
+	s.startedAt = time.Now()
+	// Fresh channel per run: Stop closed the previous one, so a restart
+	// used to panic with "close of closed channel".
+	s.stopChan = make(chan struct{})
+	s.mu.Unlock()
+
 	s.logger.WithFields(logrus.Fields{
 		"host": s.config.Host,
 		"port": s.config.Port,
@@ -188,18 +208,24 @@ func (s *Server) startHTTPS() error {
 
 // Stop stops the proxy server
 func (s *Server) Stop() {
+	s.mu.Lock()
 	if !s.started {
+		s.mu.Unlock()
 		return
 	}
+	s.started = false
+	stopChan := s.stopChan
+	s.mu.Unlock()
 
 	s.logger.Info("Stopping MITM proxy server")
-	close(s.stopChan)
+	close(stopChan)
 	s.server.Shutdown(context.Background())
-	s.started = false
 }
 
 // IsStarted returns whether the proxy server is started
 func (s *Server) IsStarted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.started
 }
 
@@ -208,15 +234,17 @@ func (s *Server) GetConfig() Config {
 	return s.config
 }
 
-// startTime stores when the server was started
-var startTime time.Time
-
-// GetStartTime returns when the server was started
+// GetStartTime returns when the server was started.
+// This used to read a package-level variable shared by every Server in the
+// process, which the race detector flagged and which reported one server's
+// start time for another.
 func (s *Server) GetStartTime() string {
-	if startTime.IsZero() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.startedAt.IsZero() {
 		return ""
 	}
-	return startTime.Format(time.RFC3339)
+	return s.startedAt.Format(time.RFC3339)
 }
 
 // ServeHTTP implements http.Handler
@@ -547,15 +575,16 @@ func (s *Server) addCapture(capture Capture) {
 	
 	// Add to in-memory storage
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	
 	// Enforce max captures
 	if len(s.captures) >= s.config.MaxCaptures {
 		// Remove oldest
 		s.captures = s.captures[1:]
 	}
-	
 	s.captures = append(s.captures, capture)
+	s.mu.Unlock()
+
+	// Persist outside the lock: disk I/O must not block the proxy path.
+	s.store.Append(capture)
 }
 
 // cleanupCaptures periodically cleans up old captures
@@ -823,6 +852,9 @@ func (s *Server) ClearCaptures() {
 	defer s.mu.Unlock()
 	
 	s.captures = make([]Capture, 0)
+	if err := s.store.Truncate(); err != nil {
+		s.logger.WithError(err).Warn("Could not clear stored captures")
+	}
 }
 
 // GetStats returns proxy statistics

@@ -52,7 +52,12 @@ func TestProxyHandler_RegisterRoutes(t *testing.T) {
 
 	handler := NewProxyHandler(proxyServer)
 	router := mux.NewRouter()
-	handler.RegisterRoutes(router)
+
+	// Mirror production: api.RegisterRoutes hands the proxy handler an
+	// "/api" subrouter, and the handler registers "/proxy/..." under it.
+	// Registering on a bare router here asserted the old double-prefixed
+	// "/api/api/proxy" behaviour.
+	handler.RegisterRoutes(router.PathPrefix("/api").Subrouter())
 
 	// Test that routes are registered
 	// We can't easily test all routes, but we can test a few

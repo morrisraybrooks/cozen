@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -29,10 +30,31 @@ type AuthConfig struct {
 	EnableJWT bool
 }
 
+// DefaultJWTSecret is the fallback signing key. It is public knowledge: any
+// token signed with it can be forged by anyone holding this source. Set
+// COZEN_JWT_SECRET to replace it.
+const DefaultJWTSecret = "cozen-default-secret-change-me"
+
+// jwtSecretFromEnv returns the configured signing key.
+//
+// k8s/cozen-deployment.yaml has always injected JWT_SECRET, but nothing read
+// it, so every deployment signed tokens with the built-in default.
+func jwtSecretFromEnv() string {
+	for _, key := range []string{"COZEN_JWT_SECRET", "JWT_SECRET"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+
+	logrus.Warn("No COZEN_JWT_SECRET set; signing tokens with the built-in " +
+		"default key, which is public. Do not expose this server.")
+	return DefaultJWTSecret
+}
+
 // DefaultAuthConfig returns a default authentication configuration
 func DefaultAuthConfig() *AuthConfig {
 	return &AuthConfig{
-		JWTSecret:          "cozen-default-secret-change-me",
+		JWTSecret:          jwtSecretFromEnv(),
 		TokenExpiration:   24 * time.Hour,
 		RefreshExpiration: 7 * 24 * time.Hour,
 		APIKeys:            make(map[string]bool),

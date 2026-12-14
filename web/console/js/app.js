@@ -149,21 +149,25 @@ class CozenApp {
 
     // Update proxy configuration
     updateProxyConfig(config) {
+        // Map each element to the API's own field name. These used to be
+        // derived from the on-screen label, which turned "HTTPS Enabled"
+        // into "https_enabled" while /api/proxy/config sends "enable_https",
+        // so the field always fell back to "-".
         const elements = {
-            proxyHost: 'Host',
-            proxyPort: 'Port',
-            proxyHTTPS: 'HTTPS Enabled',
-            proxyMaxCaptures: 'Max Captures'
+            proxyHost: 'host',
+            proxyPort: 'port',
+            proxyHTTPS: 'enable_https',
+            proxyMaxCaptures: 'max_captures'
         };
 
-        for (const [id, label] of Object.entries(elements)) {
+        for (const [id, key] of Object.entries(elements)) {
             const el = document.getElementById(id);
             if (el) {
-                let value = config[label.toLowerCase().replace(' ', '_')] ?? config[label];
+                let value = config ? config[key] : undefined;
                 if (typeof value === 'boolean') {
                     value = value ? 'Yes' : 'No';
                 }
-                el.textContent = value !== undefined ? value : '-';
+                el.textContent = (value !== undefined && value !== null) ? value : '-';
             }
         }
     }
@@ -334,7 +338,31 @@ class CozenApp {
 
     // Refresh settings page
     async refreshSettings() {
-        // Settings page will load its own data
+        const setText = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) {
+                el.textContent = (value !== undefined && value !== null && value !== '')
+                    ? value
+                    : '-';
+            }
+        };
+
+        try {
+            // This used to be an empty stub, so every field stayed at "-".
+            const config = await this.api.getSystemConfig();
+            const db = (config && config.database) || {};
+            const server = (config && config.server) || {};
+
+            setText('dbHost', db.host);
+            setText('dbPort', db.port);
+            setText('dbName', db.database);
+            setText('serverHost', server.host);
+            setText('serverPort', server.port);
+        } catch (error) {
+            console.error('Failed to load settings:', error);
+            ['dbHost', 'dbPort', 'dbName', 'serverHost', 'serverPort']
+                .forEach((id) => setText(id, null));
+        }
     }
 
     // Show capture details modal

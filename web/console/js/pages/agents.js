@@ -35,7 +35,7 @@ class CozenAgentsPage {
                 <div class="agent-card-body">
                     <p><strong>ID:</strong> ${agent.id}</p>
                     <p><strong>Type:</strong> ${agent.type}</p>
-                    <p><strong>State:</strong> ${agent.state || 'Unknown'}</p>
+                    <p><strong>State:</strong> ${this.formatState(agent.state)}</p>
                 </div>
                 <div class="agent-card-footer">
                     <button class="btn btn-primary btn-sm" onclick="startAgent('${agent.id}')">Start</button>
@@ -44,6 +44,47 @@ class CozenAgentsPage {
                 </div>
             </div>
         `;
+    }
+
+    // The API sends state as an object, which rendered as "[object Object]".
+    // Show the phase plus the counts that are actually useful at a glance.
+    formatState(state) {
+        if (!state) {
+            return 'Unknown';
+        }
+        if (typeof state !== 'object') {
+            return String(state);
+        }
+
+        const parts = [];
+        if (state.phase) {
+            parts.push(String(state.phase).replace(/_/g, ' '));
+        }
+        if (typeof state.messages_handled === 'number') {
+            parts.push(`${state.messages_handled} msg`);
+        }
+        if (typeof state.uptime_seconds === 'number') {
+            parts.push(`up ${this.formatDuration(state.uptime_seconds)}`);
+        }
+        if (state.last_error) {
+            parts.push(`error: ${state.last_error}`);
+        }
+
+        return parts.length ? parts.join(' \u00b7 ') : 'Unknown';
+    }
+
+    formatDuration(totalSeconds) {
+        const s = Math.max(0, Math.floor(totalSeconds));
+        if (s < 60) {
+            return `${s}s`;
+        }
+        if (s < 3600) {
+            return `${Math.floor(s / 60)}m`;
+        }
+        if (s < 86400) {
+            return `${Math.floor(s / 3600)}h`;
+        }
+        return `${Math.floor(s / 86400)}d`;
     }
 
     // Get status color class

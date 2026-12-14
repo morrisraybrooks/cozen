@@ -4,11 +4,13 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/morrisraybrooks/cozen/internal/api/middleware"
 )
@@ -105,7 +107,7 @@ func NewSimpleUserStore() *SimpleUserStore {
 	admin := &User{
 		ID:       "admin",
 		Username: "admin",
-		Password: "$2a$10$xJwL5v5z3b3Z3b3Z3b3Z3u", // hashed "admin"
+		Password: defaultPasswordHash("COZEN_ADMIN_PASSWORD", "admin"),
 		Email:    "admin@cozen.local",
 		Roles:    []string{"admin", "operator"},
 		IsAdmin:  true,
@@ -117,7 +119,7 @@ func NewSimpleUserStore() *SimpleUserStore {
 	operator := &User{
 		ID:       "operator",
 		Username: "operator",
-		Password: "$2a$10$xJwL5v5z3b3Z3b3Z3b3Z3u", // hashed "operator"
+		Password: defaultPasswordHash("COZEN_OPERATOR_PASSWORD", "operator"),
 		Email:    "operator@cozen.local",
 		Roles:    []string{"operator"},
 		IsAdmin:  false,
@@ -147,23 +149,58 @@ func (s *SimpleUserStore) GetUserByID(id string) (*User, error) {
 	return nil, nil
 }
 
-// ValidatePassword validates a user's password (simplified for now)
+// defaultPasswordHash returns a bcrypt hash of the password in envKey, or of
+// fallback when that variable is unset.
+//
+// The stored hashes used to be the literal string
+// "$2a$10$xJwL5v5z3b3Z3b3Z3b3Z3u" - 30 characters, where bcrypt is 60, so it
+// was not a hash at all and was never compared against anything.
+func defaultPasswordHash(envKey, fallback string) string {
+	password := strings.TrimSpace(os.Getenv(envKey))
+	if password == "" {
+		password = fallback
+		logrus.Warnf("No %s set; using the built-in default password. "+
+			"Do not expose this server.", envKey)
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		// Only happens if the password is over 72 bytes.
+		logrus.WithError(err).Errorf("Could not hash the password from %s; "+
+			"this account will not be able to log in", envKey)
+		return ""
+	}
+	return string(hash)
+}
+
+// ValidatePassword validates a user's password against its bcrypt hash.
+//
+// This used to be a hardcoded comparison against the literal strings "admin"
+// and "operator", so the stored hash was ignored and changing it had no
+// effect whatsoever.
 func (s *SimpleUserStore) ValidatePassword(username, password string) (bool, error) {
-	// In production, this would properly hash and compare
-	// For now, we'll use a simple check
 	user, err := s.GetUserByUsername(username)
 	if err != nil || user == nil {
+		// Still run a hash comparison, so a missing user does not answer
+		// faster than a wrong password.
+		bcrypt.CompareHashAndPassword(
+			[]byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"),
+			[]byte(password))
 		return false, nil
 	}
-	
-	// Simple comparison (in real implementation, use bcrypt or similar)
-	// For demo purposes, accept "admin" or "operator" as passwords
-	if (username == "admin" && password == "admin") ||
-		(username == "operator" && password == "operator") {
-		return true, nil
+
+	if !user.Enabled {
+		return false, nil
 	}
-	
-	return false, nil
+
+	if user.Password == "" {
+		return false, nil
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		return false, nil
+	}
+	return true, nil
 }
 
 // CreateUser creates a new user

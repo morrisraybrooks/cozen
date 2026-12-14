@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
@@ -13,47 +14,61 @@ import (
 type AgentInterface interface {
 	// GetType returns the agent's type
 	GetType() AgentType
-	
+
 	// GetID returns the agent's unique identifier
 	GetID() string
-	
+
 	// Initialize initializes the agent with configuration
 	Initialize(ctx context.Context, config map[string]interface{}) error
-	
+
 	// Start starts the agent's main processing loop
 	Start(ctx context.Context) error
-	
+
 	// Stop gracefully stops the agent
 	Stop(ctx context.Context) error
-	
+
 	// GetStatus returns the current status of the agent
 	GetStatus() AgentStatus
-	
+
 	// GetState returns the current internal state of the agent
 	GetState() interface{}
-	
+
 	// SendMessage sends a message to the agent
 	SendMessage(msg Message) error
-	
+
 	// OnMessage is called when the agent receives a message (to be implemented by agent)
 	OnMessage(ctx context.Context, msg Message) error
 }
 
 // BaseAgent provides common functionality for all agents
 type BaseAgent struct {
-	ID           string
-	AgentType    AgentType
-	Status       AgentStatus
-	State        interface{}
-	MessageChan  chan Message
-	StopChan     chan struct{}
-	DoneChan     chan struct{}
-	ErrorChan    chan error
-	Logger       *logrus.Entry
-	mu           sync.RWMutex
-	GraphClient  GraphClient
-	LLMClient    LLMClient
-	Config       map[string]interface{}
+	ID          string
+	AgentType   AgentType
+	Status      AgentStatus
+	State       interface{}
+	MessageChan chan Message
+	StopChan    chan struct{}
+	DoneChan    chan struct{}
+	ErrorChan   chan error
+	Logger      *logrus.Entry
+	mu          sync.RWMutex
+	GraphClient GraphClient
+	LLMClient   LLMClient
+	Config      map[string]interface{}
+
+	// Live activity, reported by GetState. Nothing ever called SetState, so
+	// the console's agent State field was permanently "Unknown"; these are
+	// facts the processing loop already has.
+	startedAt       time.Time
+	lastMessageAt   time.Time
+	messagesHandled int64
+	lastError       string
+
+	// running guards the lifecycle. Start used to be callable twice and Stop
+	// closed StopChan unconditionally, so a second Stop - or a Start after a
+	// Stop - panicked with "close of closed channel". From the console's
+	// Agents page that took the whole process down.
+	running bool
 }
 
 // GraphClient interface for knowledge graph operations
@@ -62,8 +77,8 @@ type GraphClient interface {
 	GetNode(ctx context.Context, id string) (*Node, error)
 	UpdateNode(ctx context.Context, id string, data map[string]interface{}) (*Node, error)
 	QueryNodes(ctx context.Context, filters map[string]interface{}, limit, offset int) ([]*Node, error)
-	CreateEdge(ctx context.Context, sourceID, targetID, edgeType string, properties map[string]interface{}) (*Edge, error)
-	QueryEdges(ctx context.Context, sourceID, targetID, edgeType *string) ([]*Edge, error)
+	CreateEdge(ctx context.Context, sourceID string, targetID string, edgeType string, properties map[string]interface{}) (*Edge, error)
+	QueryEdges(ctx context.Context, sourceID string, targetID string, edgeType *string) ([]*Edge, error)
 	DeleteNode(ctx context.Context, id string) error
 	DeleteEdge(ctx context.Context, id string) error
 }
@@ -157,13 +172,13 @@ type AgentOrchestrator struct {
 // NewAgentOrchestrator creates a new agent orchestrator
 func NewAgentOrchestrator(graphClient GraphClient, llmClient LLMClient, toolExecutor ToolExecutor, config map[string]interface{}) *AgentOrchestrator {
 	return &AgentOrchestrator{
-		registry:   NewAgentRegistry(),
-		messageBus: NewMessageBus(),
-		GraphClient: graphClient,
-		LLMClient:  llmClient,
+		registry:     NewAgentRegistry(),
+		messageBus:   NewMessageBus(),
+		GraphClient:  graphClient,
+		LLMClient:    llmClient,
 		ToolExecutor: toolExecutor,
-		Config:     config,
-		Logger:     logrus.WithField("component", "orchestrator"),
+		Config:       config,
+		Logger:       logrus.WithField("component", "orchestrator"),
 	}
 }
 
@@ -249,7 +264,7 @@ func (o *AgentOrchestrator) GetAgentsByType(agentType AgentType) []AgentInterfac
 type MessageBus struct {
 	subscriptions map[string]AgentInterface
 	messageChan   chan Message
-	stopChan      chan struct{}
+	stopChan      StopSignal
 	wg            sync.WaitGroup
 	mu            sync.RWMutex
 	Logger        *logrus.Entry
@@ -260,13 +275,13 @@ func NewMessageBus() *MessageBus {
 	return &MessageBus{
 		subscriptions: make(map[string]AgentInterface),
 		messageChan:   make(chan Message, 1000),
-		stopChan:      make(chan struct{}),
 		Logger:        logrus.WithField("component", "message_bus"),
 	}
 }
 
 // Start starts the message bus processing loop
 func (b *MessageBus) Start(ctx context.Context) {
+	stopChan := b.stopChan.Arm()
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
@@ -274,7 +289,7 @@ func (b *MessageBus) Start(ctx context.Context) {
 			select {
 			case msg := <-b.messageChan:
 				b.processMessage(ctx, msg)
-			case <-b.stopChan:
+			case <-stopChan:
 				b.Logger.Info("Message bus stopped")
 				return
 			}
@@ -284,7 +299,8 @@ func (b *MessageBus) Start(ctx context.Context) {
 
 // Stop stops the message bus
 func (b *MessageBus) Stop() {
-	close(b.stopChan)
+	// Fire, not close: Stop used to panic if called twice.
+	b.stopChan.Fire()
 	b.wg.Wait()
 }
 
@@ -389,11 +405,35 @@ func (a *BaseAgent) GetStatus() AgentStatus {
 	return a.Status
 }
 
-// GetState returns the current state
+// GetState returns the current state.
+// A specific agent may publish its own state with SetState. When it has not,
+// report the base loop's own activity rather than nil, which the console
+// rendered as "Unknown".
 func (a *BaseAgent) GetState() interface{} {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.State
+
+	if a.State != nil {
+		return a.State
+	}
+
+	state := map[string]interface{}{
+		"messages_handled": a.messagesHandled,
+	}
+	if a.startedAt.IsZero() {
+		state["phase"] = "not_started"
+	} else {
+		state["phase"] = "waiting"
+		state["started_at"] = a.startedAt.UTC().Format(time.RFC3339)
+		state["uptime_seconds"] = int64(time.Since(a.startedAt).Seconds())
+	}
+	if !a.lastMessageAt.IsZero() {
+		state["last_message_at"] = a.lastMessageAt.UTC().Format(time.RFC3339)
+	}
+	if a.lastError != "" {
+		state["last_error"] = a.lastError
+	}
+	return state
 }
 
 // SetStatus sets the agent's status
@@ -416,37 +456,93 @@ func (a *BaseAgent) Initialize(ctx context.Context, config map[string]interface{
 	return nil
 }
 
-// Start starts the base agent's processing loop
+// Start starts the base agent's processing loop.
+// It returns an error rather than starting a second loop if the agent is
+// already running, and gives each run fresh stop/done channels so an agent
+// can be stopped and started again.
 func (a *BaseAgent) Start(ctx context.Context) error {
-	a.SetStatus(AgentStatusRunning)
+	a.mu.Lock()
+	if a.running {
+		a.mu.Unlock()
+		return fmt.Errorf("agent %s is already running", a.ID)
+	}
+	a.running = true
+	a.startedAt = time.Now()
+	a.Status = AgentStatusRunning
+	// Fresh channels per run: the previous run closed its own.
+	a.StopChan = make(chan struct{})
+	a.DoneChan = make(chan struct{})
+	stopChan := a.StopChan
+	doneChan := a.DoneChan
+	a.mu.Unlock()
+
 	a.Logger.Info("Agent started")
+
+	// Mark the run finished exactly once, however the loop exits - including
+	// a panic in OnMessage, which previously killed the process because this
+	// loop is run from a bare goroutine.
+	defer func() {
+		if r := recover(); r != nil {
+			a.mu.Lock()
+			a.lastError = fmt.Sprintf("panic: %v", r)
+			a.mu.Unlock()
+			a.Logger.Errorf("Agent panicked: %v", r)
+		}
+		a.mu.Lock()
+		a.running = false
+		a.Status = AgentStatusIdle
+		a.mu.Unlock()
+		close(doneChan)
+	}()
 
 	for {
 		select {
 		case msg := <-a.MessageChan:
-			if err := a.OnMessage(ctx, msg); err != nil {
+			err := a.OnMessage(ctx, msg)
+
+			a.mu.Lock()
+			a.lastMessageAt = time.Now()
+			a.messagesHandled++
+			if err != nil {
+				a.lastError = err.Error()
+			}
+			a.mu.Unlock()
+
+			if err != nil {
 				a.ErrorChan <- err
 			}
-		case <-a.StopChan:
-			a.SetStatus(AgentStatusIdle)
+		case <-stopChan:
 			a.Logger.Info("Agent stopped")
-			close(a.DoneChan)
 			return nil
 		case <-ctx.Done():
-			a.SetStatus(AgentStatusIdle)
 			a.Logger.Info("Agent stopped by context")
-			close(a.DoneChan)
 			return nil
 		}
 	}
 }
 
-// Stop stops the agent
+// Stop stops the agent. It is safe to call on an agent that is not running,
+// and safe to call more than once.
 func (a *BaseAgent) Stop(ctx context.Context) error {
+	a.mu.Lock()
+	if !a.running {
+		a.mu.Unlock()
+		a.Logger.Debug("Stop called on an agent that is not running")
+		return nil
+	}
+	stopChan := a.StopChan
+	doneChan := a.DoneChan
+	a.mu.Unlock()
+
 	a.Logger.Info("Stopping agent")
-	close(a.StopChan)
-	<-a.DoneChan
-	return nil
+	close(stopChan)
+
+	select {
+	case <-doneChan:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("timed out waiting for agent %s to stop", a.ID)
+	}
 }
 
 // SendMessage sends a message to the agent

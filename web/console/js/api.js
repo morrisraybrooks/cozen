@@ -312,6 +312,11 @@ class CozenAPI {
         return this.get('/proxy/config');
     }
 
+    // Sanitized server/database settings. Carries no password or key.
+    async getSystemConfig() {
+        return this.get('/config');
+    }
+
     async updateProxyConfig(config) {
         return this.post('/proxy/config', config);
     }

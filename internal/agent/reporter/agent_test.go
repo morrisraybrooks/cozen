@@ -74,7 +74,10 @@ func (m *MockGraphClient) CreateEdge(ctx context.Context, sourceID, targetID, ed
 	return edge, nil
 }
 
-func (m *MockGraphClient) QueryEdges(ctx context.Context, sourceID, targetID, edgeType *string) ([]*core.Edge, error) {
+// Signature follows core.GraphClient: sourceID and targetID are plain
+// strings. The mocks still took *string, so these packages' tests did
+// not compile at all.
+func (m *MockGraphClient) QueryEdges(ctx context.Context, sourceID string, targetID string, edgeType *string) ([]*core.Edge, error) {
 	return m.Edges, nil
 }
 

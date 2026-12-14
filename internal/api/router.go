@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -21,6 +22,31 @@ type Handler struct {
 	AuthHandler     *handler.AuthHandler
 	AuthConfig      *middleware.AuthConfig
 	Logger          *logrus.Entry
+
+	// Orchestrator is kept so the WebSocket chat route can reach the agents.
+	Orchestrator *core.AgentOrchestrator
+
+	// SystemInfo is the sanitized configuration shown on the console's
+	// Settings page. main owns the real Config struct, so it fills this in.
+	// Never put the database password or any key in here.
+	SystemInfo map[string]interface{}
+}
+
+// SetSystemInfo sets the sanitized configuration served at /api/config.
+func (h *Handler) SetSystemInfo(info map[string]interface{}) {
+	h.SystemInfo = info
+}
+
+// GetConfig serves the sanitized configuration for the Settings page.
+func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
+	info := h.SystemInfo
+	if info == nil {
+		info = map[string]interface{}{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(info); err != nil {
+		h.Logger.WithError(err).Error("Failed to encode config")
+	}
 }
 
 // NewHandler creates a new API handler
@@ -43,6 +69,7 @@ func NewHandler(proxyServer *proxy.Server) (*Handler, error) {
 		WebSocketHandler: wsHandler,
 		AuthHandler:     authHandler,
 		AuthConfig:      authConfig,
+		Orchestrator:    orchestrator,
 		Logger:          logrus.WithField("component", "api"),
 	}
 
@@ -65,6 +92,7 @@ func NewHandlerWithOrchestrator(proxyServer *proxy.Server, orchestrator *core.Ag
 		WebSocketHandler: wsHandler,
 		AuthHandler:     authHandler,
 		AuthConfig:      authConfig,
+		Orchestrator:    orchestrator,
 		Logger:          logrus.WithField("component", "api"),
 	}
 
@@ -108,6 +136,9 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 	protectedRouter.HandleFunc("/agents/{id}/stop", h.AgentHandler.StopAgent).Methods("POST")
 	protectedRouter.HandleFunc("/agents/{id}/start", h.AgentHandler.StartAgent).Methods("POST")
 
+	// Sanitized server/database configuration for the Settings page.
+	protectedRouter.HandleFunc("/config", h.GetConfig).Methods("GET")
+
 	// Proxy routes
 	h.ProxyHandler.RegisterRoutes(protectedRouter)
 
@@ -116,6 +147,7 @@ func RegisterRoutes(router *mux.Router, h *Handler) {
 	// /ws/chat, and a browser cannot attach an Authorization header to a
 	// WebSocket handshake. The handler validates a ?token= parameter itself.
 	h.WebSocketHandler.SetAuthConfig(h.AuthConfig)
+	h.registerChatBridge()
 	h.WebSocketHandler.RegisterRoutes(router)
 
 	// User routes (require authentication)

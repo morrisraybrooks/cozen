@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -24,14 +26,16 @@ func NewAgentHandler(orchestrator *core.AgentOrchestrator) *AgentHandler {
 	}
 }
 
-// RegisterRoutes registers agent-related routes
+// RegisterRoutes registers agent-related routes on an "/api" subrouter.
+// The paths are relative: prefixing them with "/api" here produced
+// "/api/api/agents", the same bug the proxy handler had.
 func (h *AgentHandler) RegisterRoutes(router *mux.Router) {
-	router.HandleFunc("/api/agents", h.ListAgents).Methods("GET")
-	router.HandleFunc("/api/agents/{id}", h.GetAgent).Methods("GET")
-	router.HandleFunc("/api/agents/{id}/status", h.GetAgentStatus).Methods("GET")
-	router.HandleFunc("/api/agents/{id}/state", h.GetAgentState).Methods("GET")
-	router.HandleFunc("/api/agents/{id}/stop", h.StopAgent).Methods("POST")
-	router.HandleFunc("/api/agents/{id}/start", h.StartAgent).Methods("POST")
+	router.HandleFunc("/agents", h.ListAgents).Methods("GET")
+	router.HandleFunc("/agents/{id}", h.GetAgent).Methods("GET")
+	router.HandleFunc("/agents/{id}/status", h.GetAgentStatus).Methods("GET")
+	router.HandleFunc("/agents/{id}/state", h.GetAgentState).Methods("GET")
+	router.HandleFunc("/agents/{id}/stop", h.StopAgent).Methods("POST")
+	router.HandleFunc("/agents/{id}/start", h.StartAgent).Methods("POST")
 }
 
 // ListAgents returns a list of all agents
@@ -126,7 +130,12 @@ func (h *AgentHandler) StopAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := agent.Stop(r.Context()); err != nil {
+	// Bound the wait so a wedged agent cannot hold the request open, and do
+	// not use r.Context(), which is cancelled the moment we respond.
+	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := agent.Stop(stopCtx); err != nil {
 		h.logger.WithField("agent_id", id).Errorf("Failed to stop agent: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -153,8 +162,21 @@ func (h *AgentHandler) StartAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Refuse a second start rather than running two loops over one agent.
+	if agent.GetStatus() == core.AgentStatusRunning {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": "agent is already running",
+			"id":    id,
+		})
+		return
+	}
+
+	// context.Background(), not r.Context(): the request's context is
+	// cancelled as soon as this response is written, which stopped the
+	// agent again immediately.
 	go func() {
-		if err := agent.Start(r.Context()); err != nil {
+		if err := agent.Start(context.Background()); err != nil {
 			h.logger.WithField("agent_id", id).Errorf("Failed to start agent: %v", err)
 		}
 	}()

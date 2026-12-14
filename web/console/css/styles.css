@@ -750,6 +750,11 @@ html, body {
 .message .content {
     font-size: 0.875rem;
     line-height: 1.5;
+    /* Agent replies are multi-line (command lists, status tables).
+       Without this they collapsed onto a single run-on line. */
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    display: block;
 }
 
 .chat-input {

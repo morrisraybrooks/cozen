@@ -23,13 +23,14 @@ import (
 // Agent implements the Worker Agent for Cozen
 type Agent struct {
 	*core.BaseAgent
-	config   *Config
-	workerID int
-	mu       sync.RWMutex
+	config    *Config
+	workerID  int
+	mu        sync.RWMutex
 	// Current task tracking
 	currentIntent *core.Intent
 	currentTask   *core.Task
 	isBusy        bool
+	stopProcess   core.StopSignal
 }
 
 // Config holds configuration for the Worker Agent
@@ -59,12 +60,21 @@ type LLMConfig struct {
 // NewAgent creates a new Worker Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			WorkerID:     0,
-			ToolTimeouts: map[string]time.Duration{"default": 30 * time.Second},
-			WorkDir:      "/tmp/cozen-worker",
-			Shell:        "/bin/bash",
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero/empty values
+	if config.WorkerID < 0 {
+		config.WorkerID = 0
+	}
+	if config.ToolTimeouts == nil {
+		config.ToolTimeouts = map[string]time.Duration{"default": 30 * time.Second}
+	}
+	if config.WorkDir == "" {
+		config.WorkDir = "/tmp/cozen-worker"
+	}
+	if config.Shell == "" {
+		config.Shell = "/bin/bash"
 	}
 
 	agent := &Agent{
@@ -73,9 +83,9 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 			"work_dir":       config.WorkDir,
 			"tool_timeouts":  config.ToolTimeouts,
 		}),
-		config:   config,
-		workerID: config.WorkerID,
-		isBusy:    false,
+		config:    config,
+		workerID:  config.WorkerID,
+		isBusy:     false,
 	}
 
 	// Ensure work directory exists
@@ -92,18 +102,25 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.Logger.WithField("worker_id", a.workerID).Info("Worker Agent started")
 
 	// Listen for intent messages
-	go a.processIntents(ctx)
+	// Arm gives each run a fresh stop channel, so a stopped agent
+	// can be started again. The old code reused a closed channel.
+	stopChan := a.stopProcess.Arm()
+
+	go a.processIntents(ctx, stopChan)
 
 	// Call parent Start to handle other messages
 	return a.BaseAgent.Start(ctx)
 }
 
 // processIntents listens for and processes intents
-func (a *Agent) processIntents(ctx context.Context) {
+func (a *Agent) processIntents(ctx context.Context, stopChan <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
 			a.Logger.WithField("worker_id", a.workerID).Info("Worker Agent stopped")
+			return
+		case <-stopChan:
+			a.Logger.WithField("worker_id", a.workerID).Info("Worker Agent stopped by stop signal")
 			return
 		default:
 			// Check if we're busy
@@ -142,6 +159,14 @@ func (a *Agent) processIntents(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// Stop stops the Worker Agent
+func (a *Agent) Stop(ctx context.Context) error {
+	// Fire is safe to call twice; close() panicked and killed the
+	// whole process.
+	a.stopProcess.Fire()
+	return a.BaseAgent.Stop(ctx)
 }
 
 // ClaimIntent tries to claim an available intent

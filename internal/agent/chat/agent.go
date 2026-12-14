@@ -18,13 +18,15 @@ import (
 // Agent implements the Chat Agent for Cozen
 type Agent struct {
 	*core.BaseAgent
-	config     *Config
-	mu         sync.RWMutex
-	conversations map[string]*Conversation
-	activeGoals  map[string]*core.Goal
-	activeIntents map[string]*core.Intent
-	activeTasks  map[string]*core.Task
-	findings     []*core.Finding
+	config         *Config
+	mu             sync.RWMutex
+	conversations  map[string]*Conversation
+	activeGoals    map[string]*core.Goal
+	activeIntents  map[string]*core.Intent
+	activeTasks    map[string]*core.Task
+	findings       []*core.Finding
+	stopCleanup   core.StopSignal
+	stopListen    core.StopSignal
 }
 
 // Config holds configuration for the Chat Agent
@@ -122,15 +124,15 @@ type Reprioritization struct {
 // NewAgent creates a new Chat Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			ConversationTimeout: 1 * time.Hour,
-			MaxConversations:    10,
-			LLMConfig: LLMConfig{
-				Enabled:       false,
-				SystemPrompt:  "You are a cybersecurity assistant helping operators with penetration testing. Be concise and factual.",
-				UserPrompt:    "Provide status updates and answer questions about the penetration testing progress.",
-			},
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero/empty values
+	if config.ConversationTimeout <= 0 {
+		config.ConversationTimeout = 1 * time.Hour
+	}
+	if config.MaxConversations <= 0 {
+		config.MaxConversations = 10
 	}
 
 	agent := &Agent{
@@ -154,24 +156,31 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.SetStatus(core.AgentStatusRunning)
 	a.Logger.Info("Chat Agent started")
 
+	// Arm gives each run a fresh stop channel, so an agent that was stopped
+	// can be started again. The old code reused a closed channel.
+	cleanupStop := a.stopCleanup.Arm()
+	listenStop := a.stopListen.Arm()
+
 	// Start cleanup goroutine for old conversations
-	go a.cleanupConversations(ctx)
+	go a.cleanupConversations(ctx, cleanupStop)
 
 	// Start listening for updates from other agents
-	go a.listenForUpdates(ctx)
+	go a.listenForUpdates(ctx, listenStop)
 
 	// Call parent Start to handle incoming messages
 	return a.BaseAgent.Start(ctx)
 }
 
 // cleanupConversations periodically cleans up old conversations
-func (a *Agent) cleanupConversations(ctx context.Context) {
+func (a *Agent) cleanupConversations(ctx context.Context, stopChan <-chan struct{}) {
 	ticker := time.NewTicker(a.config.ConversationTimeout / 2)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopChan:
 			return
 		case <-ticker.C:
 			a.mu.Lock()
@@ -188,9 +197,23 @@ func (a *Agent) cleanupConversations(ctx context.Context) {
 }
 
 // listenForUpdates listens for status updates from other agents
-func (a *Agent) listenForUpdates(ctx context.Context) {
+func (a *Agent) listenForUpdates(ctx context.Context, stopChan <-chan struct{}) {
 	// This would be connected to the message bus in the real implementation
 	// For now, we'll update our state when messages arrive
+	select {
+	case <-ctx.Done():
+		return
+	case <-stopChan:
+		return
+	}
+}
+
+// Stop stops the Chat Agent
+func (a *Agent) Stop(ctx context.Context) error {
+	// Fire is safe to call twice; close() panicked and killed the process.
+	a.stopCleanup.Fire()
+	a.stopListen.Fire()
+	return a.BaseAgent.Stop(ctx)
 }
 
 // CreateConversation creates a new conversation for an operator

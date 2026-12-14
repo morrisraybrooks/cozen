@@ -12,8 +12,8 @@ dist/
 
 # Dependency directories
 vendor/
-go.mod
-go.sum
+# go.mod and go.sum are source, not dependencies: with them ignored, a fresh
+# clone had no module definition and could not build at all.
 
 # IDE
 .idea/
@@ -55,3 +55,6 @@ out/
 # Build artifacts
 tmp/
 temp/
+
+# Runtime capture storage written by the proxy
+data/

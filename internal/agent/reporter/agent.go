@@ -31,6 +31,7 @@ type Agent struct {
 	intents     []*core.Intent
 	tasks       []*core.Task
 	reports     []*Report
+	stopListen core.StopSignal
 }
 
 // Config holds configuration for the Reporter Agent
@@ -129,11 +130,18 @@ type ReportRequest struct {
 // NewAgent creates a new Reporter Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			OutputDir:   "/tmp/cozen-reports",
-			Formats:     []string{"json", "html"},
-			TemplateDir: "templates",
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero/empty values
+	if config.OutputDir == "" {
+		config.OutputDir = "/tmp/cozen-reports"
+	}
+	if config.Formats == nil || len(config.Formats) == 0 {
+		config.Formats = []string{"json", "html"}
+	}
+	if config.TemplateDir == "" {
+		config.TemplateDir = "templates"
 	}
 
 	agent := &Agent{
@@ -142,7 +150,7 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 			"formats":        config.Formats,
 			"template_dir":   config.TemplateDir,
 		}),
-		config:  config,
+		config:   config,
 		findings: make([]*core.Finding, 0),
 		goals:    make([]*core.Goal, 0),
 		intents:  make([]*core.Intent, 0),
@@ -164,16 +172,34 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.Logger.Info("Reporter Agent started")
 
 	// Start listening for new findings
-	go a.listenForFindings(ctx)
+	// Arm gives each run a fresh stop channel, so a stopped agent
+	// can be started again. The old code reused a closed channel.
+	stopChan := a.stopListen.Arm()
+
+	go a.listenForFindings(ctx, stopChan)
 
 	// Call parent Start to handle incoming messages
 	return a.BaseAgent.Start(ctx)
 }
 
 // listenForFindings listens for new findings to include in reports
-func (a *Agent) listenForFindings(ctx context.Context) {
+func (a *Agent) listenForFindings(ctx context.Context, stopChan <-chan struct{}) {
 	// This would be connected to the message bus in the real implementation
 	// For now, we'll update our state when messages arrive
+	select {
+	case <-ctx.Done():
+		return
+	case <-stopChan:
+		return
+	}
+}
+
+// Stop stops the Reporter Agent
+func (a *Agent) Stop(ctx context.Context) error {
+	// Fire is safe to call twice; close() panicked and killed the
+	// whole process.
+	a.stopListen.Fire()
+	return a.BaseAgent.Stop(ctx)
 }
 
 // UpdateState updates the agent's state with new information from the graph

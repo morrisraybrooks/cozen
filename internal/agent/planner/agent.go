@@ -29,6 +29,7 @@ type Agent struct {
 	cycleInterval time.Duration
 	lastCycleTime time.Time
 	cycleCount    int64
+	stopCycle     core.StopSignal
 }
 
 // Config holds configuration for the Planner Agent
@@ -58,12 +59,21 @@ type LLMConfig struct {
 // NewAgent creates a new Planner Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			MaxIntentsPerCycle: 4,
-			MaxActiveIntents:    20,
-			CycleInterval:      10 * time.Second,
-			MaxRetries:          3,
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero values
+	if config.MaxIntentsPerCycle <= 0 {
+		config.MaxIntentsPerCycle = 4
+	}
+	if config.MaxActiveIntents <= 0 {
+		config.MaxActiveIntents = 20
+	}
+	if config.CycleInterval <= 0 {
+		config.CycleInterval = 10 * time.Second
+	}
+	if config.MaxRetries <= 0 {
+		config.MaxRetries = 3
 	}
 
 	agent := &Agent{
@@ -91,14 +101,18 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.Logger.Info("Planner Agent started")
 
 	// Start the planning cycle
-	go a.runCycle(ctx)
+	// Arm gives each run a fresh stop channel, so a stopped agent
+	// can be started again. The old code reused a closed channel.
+	stopChan := a.stopCycle.Arm()
+
+	go a.runCycle(ctx, stopChan)
 
 	// Call parent Start to handle message processing
 	return a.BaseAgent.Start(ctx)
 }
 
 // runCycle runs the planning cycle at regular intervals
-func (a *Agent) runCycle(ctx context.Context) {
+func (a *Agent) runCycle(ctx context.Context, stopChan <-chan struct{}) {
 	ticker := time.NewTicker(a.cycleInterval)
 	defer ticker.Stop()
 
@@ -114,8 +128,19 @@ func (a *Agent) runCycle(ctx context.Context) {
 		case <-ctx.Done():
 			a.Logger.Info("Planner Agent cycle stopped")
 			return
+		case <-stopChan:
+			a.Logger.Info("Planner Agent cycle stopped by stop signal")
+			return
 		}
 	}
+}
+
+// Stop stops the Planner Agent
+func (a *Agent) Stop(ctx context.Context) error {
+	// Fire is safe to call twice; close() panicked and killed the
+	// whole process.
+	a.stopCycle.Fire()
+	return a.BaseAgent.Stop(ctx)
 }
 
 // plan executes one planning cycle

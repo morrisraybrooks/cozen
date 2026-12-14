@@ -31,7 +31,7 @@ type Agent struct {
 	inProgress     map[string]*RetestJob
 	completed      []*RetestResult
 	retestInterval time.Duration
-	stopChan       chan struct{}
+	stopChan       core.StopSignal
 }
 
 // Config holds configuration for the Retester Agent
@@ -112,13 +112,24 @@ type RetestStrategy struct {
 // NewAgent creates a new Retester Agent
 func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Config) *Agent {
 	if config == nil {
-		config = &Config{
-			RetestInterval:    24 * time.Hour,
-			MaxConcurrentRetests: 5,
-			RetestTimeout:      30 * time.Minute,
-			WorkDir:           "/tmp/cozen-retests",
-			Shell:             "/bin/bash",
-		}
+		config = &Config{}
+	}
+	
+	// Apply defaults for zero values
+	if config.RetestInterval <= 0 {
+		config.RetestInterval = 24 * time.Hour
+	}
+	if config.MaxConcurrentRetests <= 0 {
+		config.MaxConcurrentRetests = 5
+	}
+	if config.RetestTimeout <= 0 {
+		config.RetestTimeout = 30 * time.Minute
+	}
+	if config.WorkDir == "" {
+		config.WorkDir = "/tmp/cozen-retests"
+	}
+	if config.Shell == "" {
+		config.Shell = "/bin/bash"
 	}
 
 	agent := &Agent{
@@ -138,7 +149,6 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 		inProgress:    make(map[string]*RetestJob),
 		completed:     make([]*RetestResult, 0),
 		retestInterval: config.RetestInterval,
-		stopChan:      make(chan struct{}),
 	}
 
 	// Ensure work directory exists
@@ -154,6 +164,10 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.SetStatus(core.AgentStatusRunning)
 	a.Logger.Info("Retester Agent started")
 
+	// Arm gives each run a fresh stop channel, so a stopped agent can be
+	// started again. The old code reused a closed channel.
+	a.stopChan.Arm()
+
 	// Start the retest worker pool
 	for i := 0; i < a.config.MaxConcurrentRetests; i++ {
 		go a.retestWorker(ctx, i)
@@ -167,11 +181,14 @@ func (a *Agent) Start(ctx context.Context) error {
 }
 
 // Stop stops the Retester Agent
-func (a *Agent) Stop() error {
-	close(a.stopChan)
-	a.SetStatus(core.AgentStatusIdle)
+func (a *Agent) Stop(ctx context.Context) error {
+	// Fire is safe to call twice; close() panicked and killed the process.
+	a.stopChan.Fire()
 	a.Logger.Info("Retester Agent stopped")
-	return nil
+
+	// Stop the base message loop too. Without this the agent reported
+	// "idle" while its BaseAgent goroutine kept running.
+	return a.BaseAgent.Stop(ctx)
 }
 
 // scheduler periodically checks for findings to retest
@@ -183,7 +200,7 @@ func (a *Agent) scheduler(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-a.stopChan:
+		case <-a.stopChan.Chan():
 			return
 		case <-ticker.C:
 			a.Logger.Debug("Running retest scheduler")
@@ -299,7 +316,7 @@ func (a *Agent) retestWorker(ctx context.Context, workerID int) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-a.stopChan:
+		case <-a.stopChan.Chan():
 			return
 		default:
 			// Get next job from queue
