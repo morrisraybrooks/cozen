@@ -342,6 +342,11 @@ func (a *Agent) createTaskFromIntent(intent *core.Intent) (*core.Task, error) {
 			"target":            target,
 			"type":              targetType,
 			"intent_parameters": intent.Parameters,
+			// Carry discovered credentials (set by the planner on exploit
+			// intents) into the payload so pgdump/sshexec use the cracked
+			// login instead of falling back to the hardcoded cozen:cozen.
+			"user": extractString(intent.Parameters, "user"),
+			"pass": extractString(intent.Parameters, "pass"),
 		},
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
@@ -368,6 +373,13 @@ func (a *Agent) mapIntentToCommand(intentType, target, targetType string) (strin
 		return a.mapExposureAudit(target, targetType)
 	case "credential_audit":
 		return a.mapCredentialAudit(target, targetType)
+	// Exploitation steps
+	case "database_exploit":
+		return a.mapDatabaseExploit(target, targetType)
+	case "ssh_exploit":
+		return a.mapSSHExploit(target, targetType)
+	case "service_exploit":
+		return a.mapServiceExploit(target, targetType)
 	default:
 		return "", "", fmt.Errorf("unknown intent type: %s", intentType)
 	}
@@ -394,6 +406,36 @@ func (a *Agent) mapCredentialAudit(target, targetType string) (string, string, e
 	// 120s timeout before it could report the cracked login. The native
 	// probe cracks a weak PostgreSQL login in well under a second.
 	return "credprobe", "probe default credentials on " + target, nil
+}
+
+// mapDatabaseExploit maps database exploitation intent to command.
+// This attempts to connect using discovered credentials and extract data.
+func (a *Agent) mapDatabaseExploit(target, targetType string) (string, string, error) {
+	if targetType != "ip" && targetType != "domain" {
+		return "", "", fmt.Errorf("unsupported target type for database exploit: %s", targetType)
+	}
+	// Use the native database exploit tool to connect and dump data
+	return "pgdump", "exploit database on " + target, nil
+}
+
+// mapSSHExploit maps SSH exploitation intent to command.
+// This attempts to connect using discovered credentials and execute commands.
+func (a *Agent) mapSSHExploit(target, targetType string) (string, string, error) {
+	if targetType != "ip" && targetType != "domain" {
+		return "", "", fmt.Errorf("unsupported target type for SSH exploit: %s", targetType)
+	}
+	// Use the native SSH exploit tool to connect and execute commands
+	return "sshexec", "exploit SSH on " + target, nil
+}
+
+// mapServiceExploit maps generic service exploitation intent to command.
+// This attempts to exploit various services based on discovered vulnerabilities.
+func (a *Agent) mapServiceExploit(target, targetType string) (string, string, error) {
+	if targetType != "ip" && targetType != "domain" && targetType != "url" {
+		return "", "", fmt.Errorf("unsupported target type for service exploit: %s", targetType)
+	}
+	// Use a generic exploit tool
+	return "exploit", "exploit service on " + target, nil
 }
 
 // mapVulnerabilityScan maps vulnerability scan intent to command
@@ -481,6 +523,110 @@ func (a *Agent) executeTask(ctx context.Context, task *core.Task) (*core.ToolRes
 			Command:     command,
 			ExitCode:    0,
 			Stdout:      formatProbeOutput(hits),
+			Duration:    end.Sub(start),
+			StartedAt:   start,
+			CompletedAt: end,
+		}, nil
+	}
+
+	// pgdump: PostgreSQL exploitation using discovered credentials
+	if tool == "pgdump" {
+		target := extractString(task.Payload, "target")
+		// Extract credentials from the task payload or from the graph
+		user := extractString(task.Payload, "user")
+		pass := extractString(task.Payload, "pass")
+		// If credentials not in payload, use default cozen:cozen
+		if user == "" {
+			user = "cozen"
+		}
+		if pass == "" {
+			pass = "cozen"
+		}
+		start := time.Now()
+		dumpCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		result := runPgDump(dumpCtx, target, user, pass)
+		end := time.Now()
+		stdout := formatPgDumpOutput(result)
+		exitCode := 0
+		if !result.Success {
+			exitCode = 1
+		}
+		return &core.ToolResult{
+			ToolName:    "pgdump",
+			Command:     command,
+			ExitCode:    exitCode,
+			Stdout:      stdout,
+			Duration:    end.Sub(start),
+			StartedAt:   start,
+			CompletedAt: end,
+		}, nil
+	}
+
+	// sshexec: SSH exploitation using discovered credentials
+	if tool == "sshexec" {
+		target := extractString(task.Payload, "target")
+		// Extract credentials from the task payload or from the graph
+		user := extractString(task.Payload, "user")
+		pass := extractString(task.Payload, "pass")
+		// If credentials not in payload, use default
+		if user == "" {
+			user = "cozen"
+		}
+		if pass == "" {
+			pass = "cozen"
+		}
+		start := time.Now()
+		execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		result := runSSHExec(execCtx, target, user, pass)
+		end := time.Now()
+		stdout := formatSSHExecOutput(result)
+		exitCode := 0
+		if !result.Success {
+			exitCode = 1
+		}
+		return &core.ToolResult{
+			ToolName:    "sshexec",
+			Command:     command,
+			ExitCode:    exitCode,
+			Stdout:      stdout,
+			Duration:    end.Sub(start),
+			StartedAt:   start,
+			CompletedAt: end,
+		}, nil
+	}
+
+	// exploit: generic service exploitation using discovered credentials.
+	// Routes non-PostgreSQL/non-SSH services (FTP, Redis, etc.) to a real
+	// authenticated client; see exploit.go. This replaces the old dead
+	// branch that fell through and ran the literal string "exploit service
+	// on <target>" as a shell command.
+	if tool == "exploit" {
+		target := extractString(task.Payload, "target")
+		user := extractString(task.Payload, "user")
+		pass := extractString(task.Payload, "pass")
+		service := extractString(extractMap(task.Payload, "intent_parameters"), "service")
+		if user == "" {
+			user = "cozen"
+		}
+		if pass == "" {
+			pass = "cozen"
+		}
+		start := time.Now()
+		exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		result := runGenericExploit(exCtx, target, service, user, pass)
+		end := time.Now()
+		exitCode := 0
+		if !result.Success {
+			exitCode = 1
+		}
+		return &core.ToolResult{
+			ToolName:    "exploit",
+			Command:     command,
+			ExitCode:    exitCode,
+			Stdout:      formatExploitOutput(result),
 			Duration:    end.Sub(start),
 			StartedAt:   start,
 			CompletedAt: end,
@@ -821,6 +967,38 @@ func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result 
 			findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
 		case "ss":
 			findings = append(findings, parseExposureFindings(result.Stdout, target, intent.GoalID, worker)...)
+		}
+	}
+
+	// Also parse and store credential findings as separate nodes
+	// so exploit steps can access them
+	if result.ToolName == "credprobe" || result.ToolName == "nmap" {
+		creds := parseCredentialsFromFindings(result.Stdout, target, intent.GoalID, worker)
+		for _, cred := range creds {
+			credData := map[string]interface{}{
+				"service":       cred.Service,
+				"user":          cred.User,
+				"password":      cred.Pass,
+				"target":        target,
+				"goal_id":       intent.GoalID,
+				"discovered_by": worker,
+				"discovered_at": time.Now().Format(time.RFC3339),
+				// The planner queries credential nodes by
+				// {type: credential, status: "discovered"} to build exploit
+				// intents. Without this field the query never matches and no
+				// exploitation ever happens.
+				"status": "discovered",
+			}
+			if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeCredential), credData); err != nil {
+				a.Logger.WithError(err).Warn("Failed to store credential")
+				continue
+			}
+			a.Logger.WithFields(logrus.Fields{
+				"worker_id": a.workerID,
+				"goal_id":   intent.GoalID,
+				"service":   cred.Service,
+				"user":      cred.User,
+			}).Info("Stored credential for exploitation")
 		}
 	}
 

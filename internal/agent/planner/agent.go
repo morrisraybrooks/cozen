@@ -489,8 +489,8 @@ var allowedIntentTypes = map[string]string{
 	"general_assessment":  "General Assessment",
 	// Exploitation steps - these act on findings from audit steps
 	"database_exploit": "Database Exploitation",
-	"ssh_exploit":       "SSH Exploitation",
-	"service_exploit":   "Service Exploitation",
+	"ssh_exploit":      "SSH Exploitation",
+	"service_exploit":  "Service Exploitation",
 }
 
 // llmPlanStep is one step the model returns.
@@ -625,7 +625,7 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 
 	// Rule 4: Web application testing
 	if strings.Contains(titleLower, "web") || strings.Contains(titleLower, "application") || targetType == "url" {
-		intent := createIntent(goal.ID, "Web Application Testing",
+		intent := createIntent(goal.ID, "Web Testing",
 			fmt.Sprintf("Test web application at %s", target), 2, target, targetType)
 		intents = append(intents, intent)
 	}
@@ -684,7 +684,8 @@ func (a *Agent) finalizeAndStore(ctx context.Context, intents []*core.Intent) []
 	}
 
 	// Store intents in the graph
-	for _, intent := range intents {
+	for i := range intents {
+		intent := intents[i]
 		intentNode := &core.Node{
 			ID:   intent.ID,
 			Type: string(core.NodeTypeIntent),
@@ -701,10 +702,29 @@ func (a *Agent) finalizeAndStore(ctx context.Context, intents []*core.Intent) []
 		}
 		if err := a.storeIntent(ctx, intentNode); err != nil {
 			a.Logger.WithError(err).WithField("intent_id", intent.ID).Warn("Failed to store intent")
+		} else {
+			// Update intent ID to match the database-generated ID from storeIntent
+			intent.ID = intentNode.ID
+			intents[i] = intent
 		}
 	}
 
 	return intents
+}
+
+// intentTypeForTitle resolves a human title (e.g. "Database Exploitation")
+// back to the canonical worker intent type (e.g. "database_exploit") using
+// allowedIntentTypes as the single source of truth. Slugifying the title is
+// only a last-resort fallback: it breaks for titles whose slug differs from
+// the key (e.g. "Database Exploitation" -> "database_exploitation", which no
+// worker handles), which previously made every exploit step error out.
+func intentTypeForTitle(title string) string {
+	for key, t := range allowedIntentTypes {
+		if t == title {
+			return key
+		}
+	}
+	return strings.ToLower(strings.ReplaceAll(title, " ", "_"))
 }
 
 // createIntent creates a new intent with common fields
@@ -717,7 +737,7 @@ func createIntent(goalID, title, description string, priority int, target, targe
 		Priority:    priority,
 		Status:      string(core.IntentStatusPending),
 		Parameters: map[string]interface{}{
-			"type":        strings.ToLower(strings.ReplaceAll(title, " ", "_")),
+			"type":        intentTypeForTitle(title),
 			"target":      target,
 			"target_type": targetType,
 		},
@@ -840,7 +860,7 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 			a.Logger.WithError(err).Warn("Failed to check for existing exploit intents")
 			continue
 		}
-		
+
 		// Check if any existing intent is already an exploit intent for this service
 		hasExploit := false
 		for _, intentNode := range existingIntents {
@@ -880,11 +900,19 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 			Priority:    10, // High priority - exploit confirmed vulnerabilities
 			Status:      string(core.IntentStatusPending),
 			Parameters: map[string]interface{}{
-				"target":      target,
-				"user":        user,
-				"pass":        pass,
-				"service":     service,
+				"target":  target,
+				"user":    user,
+				"pass":    pass,
+				"service": service,
+				// The worker reads the step type from Parameters["type"] and
+				// the target kind from Parameters["target_type"] (see
+				// createTaskFromIntent / mapIntentToCommand). Using
+				// "intent_type" here left "type" empty, so every exploit
+				// intent died with `unknown intent type: ""`, and omitting
+				// target_type made mapDatabaseExploit reject it. Set both.
+				"type":        intentType,
 				"intent_type": intentType,
+				"target_type": "ip",
 			},
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
@@ -892,17 +920,17 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 
 		// Store the intent in the graph
 		intentData := map[string]interface{}{
-			"id":           intent.ID,
-			"goal_id":      intent.GoalID,
-			"title":        intent.Title,
-			"description":  intent.Description,
-			"priority":     intent.Priority,
-			"status":       intent.Status,
-			"parameters":   intent.Parameters,
-			"type":         "intent",
-			"intent_type":  intentType,
-			"created_at":   intent.CreatedAt.Format(time.RFC3339),
-			"updated_at":   intent.UpdatedAt.Format(time.RFC3339),
+			"id":          intent.ID,
+			"goal_id":     intent.GoalID,
+			"title":       intent.Title,
+			"description": intent.Description,
+			"priority":    intent.Priority,
+			"status":      intent.Status,
+			"parameters":  intent.Parameters,
+			"type":        "intent",
+			"intent_type": intentType,
+			"created_at":  intent.CreatedAt.Format(time.RFC3339),
+			"updated_at":  intent.UpdatedAt.Format(time.RFC3339),
 		}
 		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
 			a.Logger.WithError(err).Warn("Failed to create exploit intent")
@@ -921,11 +949,11 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 		// Add to active intents tracking
 		a.activeIntents[intent.ID] = intent
 		a.Logger.WithFields(logrus.Fields{
-			"intent_id":   intent.ID,
-			"goal_id":     intent.GoalID,
-			"target":      target,
-			"service":     service,
-			"user":        user,
+			"intent_id": intent.ID,
+			"goal_id":   intent.GoalID,
+			"target":    target,
+			"service":   service,
+			"user":      user,
 		}).Info("Created exploit intent for discovered credentials")
 
 		// Notify workers about the new exploit intent

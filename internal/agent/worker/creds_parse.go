@@ -157,3 +157,44 @@ func parseCredentialFindings(nmapOutput, target, goalID, discoveredBy string) []
 	}
 	return findings
 }
+
+// parseCredentialsFromFindings extracts credential information from findings
+// and returns them as probeHit structs for storage as credential nodes.
+// This is used by the exploitation system to retrieve credentials.
+func parseCredentialsFromFindings(nmapOutput, target, goalID, discoveredBy string) []probeHit {
+	var creds []probeHit
+
+	scanner := bufio.NewScanner(strings.NewReader(nmapOutput))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		lower := strings.ToLower(line)
+
+		if strings.Contains(lower, "valid credentials") {
+			// Parse "postgresql cozen:cozen - Valid credentials"
+			cred := line
+			cred = strings.TrimLeft(cred, "| ")
+			if idx := strings.Index(strings.ToLower(cred), " - valid credentials"); idx >= 0 {
+				cred = strings.TrimSpace(cred[:idx])
+			}
+			
+			// Split service and credentials
+			parts := strings.Fields(cred)
+			if len(parts) >= 2 {
+				service := parts[0]
+				// The rest should be user:pass
+				credPart := strings.Join(parts[1:], " ")
+				if strings.Contains(credPart, ":") {
+					userPass := strings.SplitN(credPart, ":", 2)
+					if len(userPass) == 2 {
+						creds = append(creds, probeHit{
+							Service: service,
+							User:    userPass[0],
+							Pass:    userPass[1],
+						})
+					}
+				}
+			}
+		}
+	}
+	return creds
+}

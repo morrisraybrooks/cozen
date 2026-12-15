@@ -58,3 +58,28 @@ func TestScanReplyCreatesGoal(t *testing.T) {
 		t.Fatal("empty reply")
 	}
 }
+
+func TestHuntRequestRouting(t *testing.T) {
+	cases := []struct {
+		text     string
+		wantTgt  string
+		wantHunt bool
+		wantTrig bool
+	}{
+		{"hunt holes on 192.168.0.169", "192.168.0.169", true, true},
+		{"find holes in 10.0.0.5", "10.0.0.5", true, true},
+		{"try to get in to 192.168.0.169", "192.168.0.169", true, true},
+		{"security audit of example.com", "example.com", true, true},
+		{"scan 192.168.0.169", "192.168.0.169", false, true},
+		{"what holes did you find?", "", false, false},
+	}
+	for _, c := range cases {
+		tgt, _, trig := parseScanRequest(c.text)
+		if trig != c.wantTrig || tgt != c.wantTgt {
+			t.Errorf("parse(%q)=(%q,%v) want (%q,%v)", c.text, tgt, trig, c.wantTgt, c.wantTrig)
+		}
+		if isHuntRequest(c.text) != c.wantHunt {
+			t.Errorf("isHuntRequest(%q)=%v want %v", c.text, isHuntRequest(c.text), c.wantHunt)
+		}
+	}
+}
