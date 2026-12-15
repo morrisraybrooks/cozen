@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Test API in Browser</title>
+    <style>
+        body { font-family: Arial, sans-serif; padding: 20px; background: #222; color: #fff; }
+        .pass { color: #4f4; }
+        .fail { color: #f44; }
+        .log { margin: 5px 0; }
+    </style>
+</head>
+<body>
+    <h1>Testing API in Browser Context</h1>
+    <div id="log"></div>
+    
+    <script>
+        const log = (msg, type = 'log') => {
+            const div = document.createElement('div');
+            div.className = `log ${type}`;
+            div.textContent = msg;
+            document.getElementById('log').appendChild(div);
+            console.log(`[${type.toUpperCase()}] ${msg}`);
+        };
+        
+        window.onerror = (msg, url, line, col, err) => {
+            log(`ERROR: ${msg} at ${url}:${line}`, 'fail');
+            return true;
+        };
+        
+        window.onunhandledrejection = (ev) => {
+            log(`UNHANDLED: ${ev.reason}`, 'fail');
+        };
+        
+        log('Test started');
+        
+        // Test 1: Can we make a fetch request?
+        log('\n1. Testing basic fetch...', 'log');
+        fetch('http://localhost:8080/api/health')
+            .then(r => r.json())
+            .then(data => log(`   ✓ Health: ${JSON.stringify(data)}`, 'pass'))
+            .catch(e => log(`   ✗ Health failed: ${e.message}`, 'fail'));
+        
+        // Test 2: Can we login?
+        setTimeout(() => {
+            log('\n2. Testing login...', 'log');
+            fetch('http://localhost:8080/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: 'admin', password: 'admin' })
+            })
+            .then(r => r.json())
+            .then(data => {
+                log(`   ✓ Login: Got token`, 'pass');
+                localStorage.setItem('cozen_access_token', data.access_token);
+            })
+            .catch(e => log(`   ✗ Login failed: ${e.message}`, 'fail'));
+        }, 1000);
+        
+        // Test 3: Can we access localStorage?
+        setTimeout(() => {
+            log('\n3. Testing localStorage...', 'log');
+            try {
+                localStorage.setItem('test', 'value');
+                const val = localStorage.getItem('test');
+                if (val === 'value') {
+                    log('   ✓ localStorage works', 'pass');
+                } else {
+                    log(`   ✗ localStorage returned: ${val}`, 'fail');
+                }
+            } catch (e) {
+                log(`   ✗ localStorage failed: ${e.message}`, 'fail');
+            }
+        }, 2000);
+        
+        // Test 4: Test window.COZEN_CREDENTIALS
+        setTimeout(() => {
+            log('\n4. Testing window.COZEN_CREDENTIALS...', 'log');
+            const creds = window.COZEN_CREDENTIALS || {};
+            log(`   Credentials: ${JSON.stringify(creds)}`, 'log');
+        }, 3000);
+        
+        // Test 5: Test origin
+        setTimeout(() => {
+            log('\n5. Testing window.location...', 'log');
+            log(`   origin: ${window.location.origin}`, 'log');
+            log(`   hostname: ${window.location.hostname}`, 'log');
+            log(`   port: ${window.location.port}`, 'log');
+            log(`   href: ${window.location.href}`, 'log');
+        }, 4000);
+        
+        log('\nTests queued. Check results above.');
+    </script>
+</body>
+</html>

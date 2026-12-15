@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Cozen Console Test</title>
+    <style>
+        body { font-family: Arial, sans-serif; padding: 20px; background: #1a1a1a; color: #fff; }
+        .error { color: #ff4444; }
+        .ok { color: #44ff44; }
+        .log { background: #2a2a2a; padding: 10px; margin: 10px 0; border-radius: 5px; }
+        #output { background: #000; padding: 20px; margin: 20px 0; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h1>Cozen Console Diagnostic</h1>
+    <p>This page tests the Cozen console JavaScript to find errors.</p>
+    
+    <div class="log">
+        <h3>Test Results:</h3>
+        <div id="output"></div>
+    </div>
+
+    <script>
+        const log = (msg, type = 'log') => {
+            const div = document.createElement('div');
+            div.className = type;
+            div.textContent = msg;
+            document.getElementById('output').appendChild(div);
+            console.log(`[${type.toUpperCase()}] ${msg}`);
+        };
+
+        // Override window functions to capture errors
+        const originalError = window.onerror;
+        window.onerror = function(message, source, lineno, colno, error) {
+            log(`ERROR: ${message} (${source}:${lineno}:${colno})`, 'error');
+            if (originalError) originalError(message, source, lineno, colno, error);
+            return true;
+        };
+
+        const originalUnhandled = window.onunhandledrejection;
+        window.onunhandledrejection = function(event) {
+            log(`UNHANDLED REJECTION: ${event.reason}`, 'error');
+            if (originalUnhandled) originalUnhandled(event);
+        };
+
+        log('Starting tests...');
+        
+        // Test 1: Check if fetch works
+        log('\n1. Testing fetch to /api/health...', 'log');
+        fetch('http://localhost:8080/api/health')
+            .then(response => {
+                if (response.ok) {
+                    return response.json();
+                }
+                throw new Error(`HTTP ${response.status}`);
+            })
+            .then(data => log(`   ✓ Health check: ${JSON.stringify(data)}`, 'ok'))
+            .catch(error => log(`   ✗ Health check failed: ${error.message}`, 'error'));
+
+        // Test 2: Check if login works
+        log('\n2. Testing login...', 'log');
+        fetch('http://localhost:8080/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: 'admin', password: 'admin' })
+        })
+            .then(response => {
+                if (response.ok) {
+                    return response.json();
+                }
+                throw new Error(`HTTP ${response.status}`);
+            })
+            .then(data => {
+                log(`   ✓ Login successful, got token`, 'ok');
+                localStorage.setItem('cozen_access_token', data.access_token);
+            })
+            .catch(error => log(`   ✗ Login failed: ${error.message}`, 'error'));
+
+        // Test 3: Check if we can load agents
+        setTimeout(() => {
+            log('\n3. Testing agents endpoint...', 'log');
+            const token = localStorage.getItem('cozen_access_token');
+            fetch('http://localhost:8080/api/agents', {
+                headers: { 'Authorization': `Bearer ${token}` }
+            })
+                .then(response => {
+                    if (response.ok) {
+                        return response.json();
+                    }
+                    throw new Error(`HTTP ${response.status}`);
+                })
+                .then(data => log(`   ✓ Got ${data.length} agents`, 'ok'))
+                .catch(error => log(`   ✗ Agents failed: ${error.message}`, 'error'));
+        }, 1000);
+
+        // Test 4: Check if static files load
+        setTimeout(() => {
+            log('\n4. Testing static file loading...', 'log');
+            
+            // Test CSS
+            fetch('http://localhost:8080/console/css/styles.css')
+                .then(r => r.ok ? log('   ✓ styles.css loaded', 'ok') : log('   ✗ styles.css failed', 'error'))
+                .catch(e => log(`   ✗ styles.css error: ${e.message}`, 'error'));
+            
+            // Test api.js
+            fetch('http://localhost:8080/console/js/api.js')
+                .then(r => r.ok ? log('   ✓ api.js loaded', 'ok') : log('   ✗ api.js failed', 'error'))
+                .catch(e => log(`   ✗ api.js error: ${e.message}`, 'error'));
+            
+            // Test app.js
+            fetch('http://localhost:8080/console/js/app.js')
+                .then(r => r.ok ? log('   ✓ app.js loaded', 'ok') : log('   ✗ app.js failed', 'error'))
+                .catch(e => log(`   ✗ app.js error: ${e.message}`, 'error'));
+        }, 2000);
+
+        // Test 5: Try loading the scripts dynamically
+        setTimeout(() => {
+            log('\n5. Testing dynamic script loading...', 'log');
+            
+            const script = document.createElement('script');
+            script.src = 'http://localhost:8080/console/js/api.js';
+            script.onload = () => {
+                if (window.cozenAPI) {
+                    log('   ✓ CozenAPI defined after loading api.js', 'ok');
+                    
+                    // Try to use it
+                    window.cozenAPI.healthCheck()
+                        .then(() => log('   ✓ healthCheck() works', 'ok'))
+                        .catch(e => log(`   ✗ healthCheck() failed: ${e.message}`, 'error'));
+                } else {
+                    log('   ✗ CozenAPI not defined after loading api.js', 'error');
+                }
+            };
+            script.onerror = () => log('   ✗ Failed to load api.js script', 'error');
+            document.body.appendChild(script);
+        }, 3000);
+
+        log('\nTests initialized. Check results above.\n');
+    </script>
+</body>
+</html>
