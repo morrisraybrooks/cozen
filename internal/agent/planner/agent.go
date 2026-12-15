@@ -465,6 +465,7 @@ func (a *Agent) createIntentsForGoalLocked(ctx context.Context, goal *core.Goal)
 			a.Logger.WithField("goal_id", goal.ID).
 				Warn("LLM planning returned no usable steps; falling back to keyword rules")
 		} else {
+			intents = a.ensureBaselineSteps(goal, intents)
 			a.Logger.WithFields(logrus.Fields{
 				"goal_id": goal.ID,
 				"steps":   len(intents),
@@ -473,7 +474,35 @@ func (a *Agent) createIntentsForGoalLocked(ctx context.Context, goal *core.Goal)
 		}
 	}
 
-	return a.createIntentsRuleBased(ctx, goal)
+	ruleIntents, err := a.createIntentsRuleBased(ctx, goal)
+	if err != nil {
+		return nil, err
+	}
+	return a.ensureBaselineSteps(goal, ruleIntents), nil
+}
+
+// ensureBaselineSteps guarantees that every goal runs a Credential Audit,
+// whatever the model or the keyword rules chose. That step carries not just
+// the default-password probe but the unauthenticated-service checks (MQTT
+// anonymous, SMB null session, telnet no-auth), so a plan that lists only
+// enumeration and exploitation still gets the access probing a real audit
+// needs. It appends the step only when it is missing.
+func (a *Agent) ensureBaselineSteps(goal *core.Goal, intents []*core.Intent) []*core.Intent {
+	for _, in := range intents {
+		if extractString(in.Parameters, "type") == "credential_audit" {
+			return intents
+		}
+	}
+	target := extractString(goal.ScopeBoundaries, "target")
+	targetType := extractString(goal.ScopeBoundaries, "target_type")
+	if targetType != "ip" && targetType != "domain" {
+		return intents // credential audit only supports ip/domain targets
+	}
+	priority := len(intents) + 1
+	audit := createIntent(goal.ID, "Credential Audit",
+		fmt.Sprintf("Probe default credentials and unauthenticated service access on %s", target),
+		priority, target, targetType)
+	return append(intents, audit)
 }
 
 // allowedIntentTypes are the step types a Worker knows how to run (see the

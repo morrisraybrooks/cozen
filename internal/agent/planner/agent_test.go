@@ -794,3 +794,25 @@ func TestCreateIntentsLLM_ErrorAndEmpty(t *testing.T) {
 		t.Errorf("expected 0 valid intents, got %d", len(intents))
 	}
 }
+
+func TestEnsureBaselineStepsAddsCredentialAudit(t *testing.T) {
+	a := &Agent{}
+	goal := &core.Goal{ID: "g1", ScopeBoundaries: map[string]interface{}{"target": "10.0.0.5", "target_type": "ip"}}
+	// A plan with no credential audit gets one appended.
+	in := []*core.Intent{createIntent("g1", "Service Enumeration", "x", 1, "10.0.0.5", "ip")}
+	out := a.ensureBaselineSteps(goal, in)
+	found := false
+	for _, i := range out {
+		if extractString(i.Parameters, "type") == "credential_audit" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("credential_audit not added; got %d intents", len(out))
+	}
+	// A plan that already has one is unchanged.
+	in2 := []*core.Intent{createIntent("g1", "Credential Audit", "x", 1, "10.0.0.5", "ip")}
+	if got := a.ensureBaselineSteps(goal, in2); len(got) != 1 {
+		t.Fatalf("duplicate credential_audit added; got %d", len(got))
+	}
+}

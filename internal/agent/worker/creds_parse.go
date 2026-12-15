@@ -176,7 +176,7 @@ func parseCredentialsFromFindings(nmapOutput, target, goalID, discoveredBy strin
 			if idx := strings.Index(strings.ToLower(cred), " - valid credentials"); idx >= 0 {
 				cred = strings.TrimSpace(cred[:idx])
 			}
-			
+
 			// Split service and credentials
 			parts := strings.Fields(cred)
 			if len(parts) >= 2 {
@@ -197,4 +197,44 @@ func parseCredentialsFromFindings(nmapOutput, target, goalID, discoveredBy strin
 		}
 	}
 	return creds
+}
+
+// parseServiceAccessFindings reads the ACCESS| lines the service probes append
+// to the credprobe output ("ACCESS|severity|service|port|message") and turns
+// each into a finding. These are unauthenticated-access results (MQTT
+// anonymous, SMB null session, telnet no-auth), distinct from the credential
+// findings parseCredentialFindings handles.
+func parseServiceAccessFindings(output, target, goalID, discoveredBy string) []*core.Finding {
+	now := time.Now()
+	var findings []*core.Finding
+
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "ACCESS|") {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 5)
+		if len(parts) != 5 {
+			continue
+		}
+		severity, service, port, message := parts[1], parts[2], parts[3], parts[4]
+		asset := target
+		if port != "" {
+			asset = fmt.Sprintf("%s:%s", target, port)
+		}
+		findings = append(findings, &core.Finding{
+			Title:          fmt.Sprintf("Unauthenticated %s access on %s", strings.ToUpper(service), asset),
+			Severity:       severity,
+			Status:         "open",
+			Category:       "access",
+			Description:    message,
+			GoalID:         goalID,
+			DiscoveredBy:   discoveredBy,
+			AffectedAssets: []string{asset},
+			DiscoveredAt:   now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}
+	return findings
 }

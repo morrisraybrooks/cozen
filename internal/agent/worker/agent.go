@@ -517,12 +517,17 @@ func (a *Agent) executeTask(ctx context.Context, task *core.Task) (*core.ToolRes
 		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		hits := runCredentialProbe(probeCtx, target)
+		// Beyond default passwords, probe telnet, MQTT, and SMB for
+		// unauthenticated access (anonymous MQTT, SMB null session, telnet
+		// no-auth). Any telnet default-cred hit joins the credential hits.
+		access, svcCreds := a.runServiceProbes(probeCtx, target)
+		hits = append(hits, svcCreds...)
 		end := time.Now()
 		return &core.ToolResult{
 			ToolName:    "credprobe",
 			Command:     command,
 			ExitCode:    0,
-			Stdout:      formatProbeOutput(hits),
+			Stdout:      formatProbeOutput(hits) + formatServiceAccess(access),
 			Duration:    end.Sub(start),
 			StartedAt:   start,
 			CompletedAt: end,
@@ -965,6 +970,9 @@ func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result 
 			// The probe emits the same "Valid credentials" lines the nmap
 			// parser reads, so one parser serves both.
 			findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
+			// Plus unauthenticated-access findings (MQTT anonymous, SMB null
+			// session, telnet no-auth) from the ACCESS| lines.
+			findings = append(findings, parseServiceAccessFindings(result.Stdout, target, intent.GoalID, worker)...)
 		case "ss":
 			findings = append(findings, parseExposureFindings(result.Stdout, target, intent.GoalID, worker)...)
 		}
