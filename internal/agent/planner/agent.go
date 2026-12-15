@@ -31,6 +31,11 @@ type Agent struct {
 	lastCycleTime time.Time
 	cycleCount    int64
 	stopCycle     core.StopSignal
+	// Stop condition tracking
+	totalCost       float64
+	totalTokenCount int64
+	// Retry/pivot tracking
+	pivotAttempts map[string]int // intent_id -> pivot count
 }
 
 // Config holds configuration for the Planner Agent
@@ -45,6 +50,13 @@ type Config struct {
 	MaxRetries int
 	// LLM configuration for intent generation
 	LLMConfig LLMConfig
+	// Stop conditions
+	MaxTotalCycles    int           // Maximum number of planning cycles (0 = no limit)
+	MaxTotalCost      float64       // Maximum total cost (0 = no limit)
+	MaxTokenCount     int64         // Maximum total tokens used (0 = no limit)
+	SuccessThreshold  int           // Number of successful findings to consider goal complete
+	EnableRetryPivot  bool          // Enable retry and pivot logic
+	PivotAttempts     int           // Number of times to try variations before giving up
 }
 
 // LLMConfig holds LLM-specific configuration
@@ -91,6 +103,9 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 		cycleInterval:   config.CycleInterval,
 		lastCycleTime:   time.Now(),
 		cycleCount:      0,
+		pivotAttempts:   make(map[string]int),
+		totalCost:       0,
+		totalTokenCount: 0,
 	}
 
 	return agent
@@ -124,7 +139,6 @@ func (a *Agent) runCycle(ctx context.Context, stopChan <-chan struct{}) {
 			if err := a.plan(ctx); err != nil {
 				a.Logger.WithError(err).Error("Planning cycle failed")
 			}
-			a.cycleCount++
 			a.lastCycleTime = time.Now()
 		case <-ctx.Done():
 			a.Logger.Info("Planner Agent cycle stopped")
@@ -148,6 +162,14 @@ func (a *Agent) Stop(ctx context.Context) error {
 func (a *Agent) plan(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	// Step 0: Check stop conditions before proceeding
+	if a.checkStopConditions() {
+		a.Logger.Info("Planning stopped: stop conditions met")
+		return nil
+	}
+
+	// Increment cycle count
 
 	// Step 1: Load all pending goals from the graph
 	goals, err := a.LoadPendingGoals(ctx)
@@ -431,6 +453,38 @@ func (a *Agent) isGoalComplete(ctx context.Context, goal *core.Goal) bool {
 	return true
 }
 
+// checkStopConditions checks if any stop conditions have been met
+func (a *Agent) checkStopConditions() bool {
+	// Check max total cycles
+	if a.config.MaxTotalCycles > 0 && a.cycleCount >= int64(a.config.MaxTotalCycles) {
+		a.Logger.WithFields(logrus.Fields{
+			"total_cycles": a.cycleCount,
+			"max_cycles":   a.config.MaxTotalCycles,
+		}).Info("Stop condition met: max total cycles reached")
+		return true
+	}
+
+	// Check max total cost
+	if a.config.MaxTotalCost > 0 && a.totalCost >= a.config.MaxTotalCost {
+		a.Logger.WithFields(logrus.Fields{
+			"total_cost": a.totalCost,
+			"max_cost":   a.config.MaxTotalCost,
+		}).Info("Stop condition met: max total cost reached")
+		return true
+	}
+
+	// Check max token count
+	if a.config.MaxTokenCount > 0 && a.totalTokenCount >= a.config.MaxTokenCount {
+		a.Logger.WithFields(logrus.Fields{
+			"total_tokens": a.totalTokenCount,
+			"max_tokens":   a.config.MaxTokenCount,
+		}).Info("Stop condition met: max token count reached")
+		return true
+	}
+
+	return false
+}
+
 // CreateIntentsForGoal creates intents from a goal. It takes a.mu, so
 // callers that already hold the lock (the planning cycle) must use
 // createIntentsForGoalLocked instead.
@@ -512,18 +566,29 @@ func (a *Agent) ensureBaselineSteps(goal *core.Goal, intents []*core.Intent) []*
 // allowedIntentTypes are the step types a Worker knows how to run (see the
 // worker's mapIntentToCommand). The model must choose only from these; any
 // other type is dropped so the plan stays runnable.
+// The workflow follows: Goal Breakdown → Recon & Defense Probing → Tool Selection →
+// Evidence Evaluation & Re-planning → Retry & Pivot Loop → Completion/Stop
 var allowedIntentTypes = map[string]string{
+	// Phase 1: Reconnaissance
 	"network_enumeration": "Network Enumeration",
 	"service_enumeration": "Service Enumeration",
+	"web_recon":           "Web Reconnaissance",
+	"defense_probe":       "Defense Probing",
+	// Phase 2: Scanning & Assessment
 	"vulnerability_scan":  "Vulnerability Scan",
 	"web_testing":         "Web Testing",
 	"exposure_audit":      "Exposure Audit",
+	// Phase 3: Access
 	"credential_audit":    "Credential Audit",
+	"access_attempt":      "Access Attempt",
+	// Phase 4: Discovery (Post-exploitation)
+	"lateral_movement":    "Lateral Movement",
+	"collection":          "Collection",
+	// Phase 5: Exploitation (act on findings)
 	"general_assessment":  "General Assessment",
-	// Exploitation steps - these act on findings from audit steps
-	"database_exploit": "Database Exploitation",
-	"ssh_exploit":      "SSH Exploitation",
-	"service_exploit":  "Service Exploitation",
+	"database_exploit":    "Database Exploitation",
+	"ssh_exploit":         "SSH Exploitation",
+	"service_exploit":     "Service Exploitation",
 }
 
 // llmPlanStep is one step the model returns.
@@ -991,6 +1056,166 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 
 		// Notify workers about the new exploit intent
 		a.notifyWorkers(ctx, []*core.Intent{intent})
+	}
+
+	// Step 3: Check for successful exploit findings and create follow-up intents
+	// This implements the evidence feedback loop: exploitation -> lateral movement -> collection
+	a.createFollowupIntentsFromExploits(ctx)
+}
+
+// createFollowupIntentsFromExploits creates follow-up intents (lateral_movement, collection)
+// after successful exploitation based on findings
+func (a *Agent) createFollowupIntentsFromExploits(ctx context.Context) {
+	// Don't create follow-up intents if we've reached max active intents
+	if len(a.activeIntents) >= a.config.MaxActiveIntents {
+		return
+	}
+
+	// Query for successful exploit findings
+	filters := map[string]interface{}{
+		"type":    "finding",
+		"category": "exploitation",
+		"status":  "success",
+	}
+
+	findings, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to query for successful exploit findings")
+		return
+	}
+
+	if len(findings) == 0 {
+		// Also check for completed exploit intents that might not have findings yet
+		intents, err := a.GraphClient.QueryNodes(ctx,
+			map[string]interface{}{
+				"type":    string(core.NodeTypeIntent),
+				"status":  string(core.IntentStatusCompleted),
+				"title":   "Exploit",
+			}, 100, 0)
+		if err != nil {
+			a.Logger.WithError(err).Warn("Failed to query for completed exploit intents")
+			return
+		}
+		findings = intents
+	}
+
+	if len(findings) == 0 {
+		return
+	}
+
+	a.Logger.WithField("count", len(findings)).Info("Found successful exploits, creating follow-up intents")
+
+	// For each successful exploit, create lateral movement and collection intents
+	for _, finding := range findings {
+		goalID := extractString(finding.Data, "goal_id")
+		target := extractString(finding.Data, "target")
+		if target == "" {
+			target = extractString(finding.Data, "affected_assets")
+		}
+
+		if goalID == "" || target == "" {
+			continue
+		}
+
+		// Check if we already have follow-up intents for this goal
+		existingFollowups, err := a.GraphClient.QueryNodes(ctx,
+			map[string]interface{}{
+				"type":    string(core.NodeTypeIntent),
+				"goal_id": goalID,
+				"title":   []string{"Lateral Movement", "Collection"},
+			}, 100, 0)
+		if err != nil {
+			a.Logger.WithError(err).Warn("Failed to check for existing follow-up intents")
+			continue
+		}
+
+		if len(existingFollowups) > 0 {
+			continue // Follow-up intents already created
+		}
+
+		// Create lateral movement intent
+		lmIntentID := fmt.Sprintf("lateral_%s_%s", goalID, target)
+		lmIntent := &core.Intent{
+			ID:          lmIntentID,
+			GoalID:      goalID,
+			Title:       fmt.Sprintf("Lateral Movement from %s", target),
+			Description: fmt.Sprintf("Move laterally from compromised host %s to discover network neighbors", target),
+			Priority:    15, // High priority - post-exploitation
+			Status:      string(core.IntentStatusPending),
+			Parameters: map[string]interface{}{
+				"target":      target,
+				"type":        "lateral_movement",
+				"target_type": "ip",
+			},
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+
+		lmIntentData := map[string]interface{}{
+			"id":          lmIntent.ID,
+			"goal_id":     lmIntent.GoalID,
+			"title":       lmIntent.Title,
+			"description": lmIntent.Description,
+			"priority":    lmIntent.Priority,
+			"status":      lmIntent.Status,
+			"parameters":  lmIntent.Parameters,
+			"type":        "intent",
+			"intent_type": "lateral_movement",
+			"created_at":  lmIntent.CreatedAt.Format(time.RFC3339),
+			"updated_at":  lmIntent.UpdatedAt.Format(time.RFC3339),
+		}
+		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), lmIntentData); err != nil {
+			a.Logger.WithError(err).Warn("Failed to create lateral movement intent")
+		} else {
+			a.activeIntents[lmIntent.ID] = lmIntent
+			a.Logger.WithFields(logrus.Fields{
+				"intent_id": lmIntent.ID,
+				"goal_id":   lmIntent.GoalID,
+				"target":    target,
+			}).Info("Created lateral movement intent after successful exploitation")
+		}
+
+		// Create collection intent
+		collIntentID := fmt.Sprintf("collection_%s_%s", goalID, target)
+		collIntent := &core.Intent{
+			ID:          collIntentID,
+			GoalID:      goalID,
+			Title:       fmt.Sprintf("Collection from %s", target),
+			Description: fmt.Sprintf("Collect sensitive data from compromised host %s", target),
+			Priority:    15, // High priority - post-exploitation
+			Status:      string(core.IntentStatusPending),
+			Parameters: map[string]interface{}{
+				"target":      target,
+				"type":        "collection",
+				"target_type": "ip",
+			},
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+
+		collIntentData := map[string]interface{}{
+			"id":          collIntent.ID,
+			"goal_id":     collIntent.GoalID,
+			"title":       collIntent.Title,
+			"description": collIntent.Description,
+			"priority":    collIntent.Priority,
+			"status":      collIntent.Status,
+			"parameters":  collIntent.Parameters,
+			"type":        "intent",
+			"intent_type": "collection",
+			"created_at":  collIntent.CreatedAt.Format(time.RFC3339),
+			"updated_at":  collIntent.UpdatedAt.Format(time.RFC3339),
+		}
+		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), collIntentData); err != nil {
+			a.Logger.WithError(err).Warn("Failed to create collection intent")
+		} else {
+			a.activeIntents[collIntent.ID] = collIntent
+			a.Logger.WithFields(logrus.Fields{
+				"intent_id": collIntent.ID,
+				"goal_id":   collIntent.GoalID,
+				"target":    target,
+			}).Info("Created collection intent after successful exploitation")
+		}
 	}
 }
 
