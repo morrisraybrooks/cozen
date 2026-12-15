@@ -200,6 +200,11 @@ func (a *Agent) plan(ctx context.Context) error {
 		a.notifyWorkers(ctx, intents)
 	}
 
+	// Step 2.5: Check for completed audit steps and create exploit intents
+	// This enables the "use the hole" functionality by chaining exploit steps
+	// after audit steps that discover credentials
+	a.createExploitIntentsFromFindings(ctx)
+
 	// Step 3: Resolve goals whose intents have all finished, reading the
 	// graph directly (not the stale in-memory intent statuses).
 	a.checkCompletedIntents(ctx)
@@ -482,6 +487,10 @@ var allowedIntentTypes = map[string]string{
 	"exposure_audit":      "Exposure Audit",
 	"credential_audit":    "Credential Audit",
 	"general_assessment":  "General Assessment",
+	// Exploitation steps - these act on findings from audit steps
+	"database_exploit": "Database Exploitation",
+	"ssh_exploit":       "SSH Exploitation",
+	"service_exploit":   "Service Exploitation",
 }
 
 // llmPlanStep is one step the model returns.
@@ -762,6 +771,165 @@ func (a *Agent) notifyWorkers(ctx context.Context, intents []*core.Intent) {
 
 	if err := a.SendMessage(msg); err != nil {
 		a.Logger.WithError(err).Warn("Failed to notify workers")
+	}
+}
+
+// createExploitIntentsFromFindings scans the knowledge graph for credential
+// findings from completed audit steps and creates exploit intents to use them.
+// This implements the "use the hole" functionality by chaining exploit steps
+// after audit steps.
+func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
+	// Don't create exploit intents if we've reached max active intents
+	if len(a.activeIntents) >= a.config.MaxActiveIntents {
+		return
+	}
+
+	// Query for credential nodes that haven't been exploited yet
+	credNodes, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{
+			"type":   string(core.NodeTypeCredential),
+			"status": "discovered",
+		}, 100, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to query for credentials")
+		return
+	}
+
+	// Filter out already exploited credentials (can't use boolean in query)
+	var unexploitedCreds []*core.Node
+	for _, credNode := range credNodes {
+		// Check if the credential has been marked as exploited
+		if exploited, ok := credNode.Data["exploited"].(bool); ok && exploited {
+			continue
+		}
+		// Also check string representation
+		if exploitedStr, ok := credNode.Data["exploited"].(string); ok && exploitedStr == "true" {
+			continue
+		}
+		unexploitedCreds = append(unexploitedCreds, credNode)
+	}
+
+	if len(unexploitedCreds) == 0 {
+		return
+	}
+
+	a.Logger.WithField("count", len(unexploitedCreds)).Info("Found credentials to exploit")
+
+	// For each credential, create an exploit intent
+	for _, credNode := range unexploitedCreds {
+		target := extractString(credNode.Data, "target")
+		service := extractString(credNode.Data, "service")
+		user := extractString(credNode.Data, "user")
+		pass := extractString(credNode.Data, "password")
+		goalID := extractString(credNode.Data, "goal_id")
+
+		if target == "" || user == "" || pass == "" {
+			a.Logger.Warn("Credential node missing required fields")
+			continue
+		}
+
+		// Skip if we already have an exploit intent for this credential
+		// Query for any intent related to this goal and target
+		existingIntents, err := a.GraphClient.QueryNodes(ctx,
+			map[string]interface{}{
+				"type":    string(core.NodeTypeIntent),
+				"goal_id": goalID,
+				"target":  target,
+			}, 100, 0)
+		if err != nil {
+			a.Logger.WithError(err).Warn("Failed to check for existing exploit intents")
+			continue
+		}
+		
+		// Check if any existing intent is already an exploit intent for this service
+		hasExploit := false
+		for _, intentNode := range existingIntents {
+			if intentType, ok := intentNode.Data["intent_type"].(string); ok {
+				if intentType == "database_exploit" || intentType == "ssh_exploit" || intentType == "service_exploit" {
+					// Check if it's for the same service
+					if svc, ok := intentNode.Data["service"].(string); ok && svc == service {
+						// Also check if the user matches
+						if u, ok := intentNode.Data["user"].(string); ok && u == user {
+							hasExploit = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if hasExploit {
+			continue
+		}
+
+		// Determine which exploit type to use based on service
+		intentType := "service_exploit"
+		switch strings.ToLower(service) {
+		case "postgresql", "postgres", "mysql", "mariadb":
+			intentType = "database_exploit"
+		case "ssh":
+			intentType = "ssh_exploit"
+		}
+
+		// Create exploit intent
+		intentID := fmt.Sprintf("exploit_%s_%s_%s", goalID, target, user)
+		intent := &core.Intent{
+			ID:          intentID,
+			GoalID:      goalID,
+			Title:       fmt.Sprintf("Exploit %s credentials on %s", service, target),
+			Description: fmt.Sprintf("Use discovered credentials (%s:%s) to access %s on %s", user, pass, service, target),
+			Priority:    10, // High priority - exploit confirmed vulnerabilities
+			Status:      string(core.IntentStatusPending),
+			Parameters: map[string]interface{}{
+				"target":      target,
+				"user":        user,
+				"pass":        pass,
+				"service":     service,
+				"intent_type": intentType,
+			},
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+
+		// Store the intent in the graph
+		intentData := map[string]interface{}{
+			"id":           intent.ID,
+			"goal_id":      intent.GoalID,
+			"title":        intent.Title,
+			"description":  intent.Description,
+			"priority":     intent.Priority,
+			"status":       intent.Status,
+			"parameters":   intent.Parameters,
+			"type":         "intent",
+			"intent_type":  intentType,
+			"created_at":   intent.CreatedAt.Format(time.RFC3339),
+			"updated_at":   intent.UpdatedAt.Format(time.RFC3339),
+		}
+		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
+			a.Logger.WithError(err).Warn("Failed to create exploit intent")
+			continue
+		}
+
+		// Mark the credential as exploited
+		credNode.Data["exploited"] = true
+		credNode.Data["exploited_at"] = time.Now().Format(time.RFC3339)
+		credNode.Data["exploit_intent_id"] = intent.ID
+		if _, err := a.GraphClient.UpdateNode(ctx, credNode.ID, credNode.Data); err != nil {
+			a.Logger.WithError(err).Warn("Failed to mark credential as exploited")
+			// Don't fail - the intent was created
+		}
+
+		// Add to active intents tracking
+		a.activeIntents[intent.ID] = intent
+		a.Logger.WithFields(logrus.Fields{
+			"intent_id":   intent.ID,
+			"goal_id":     intent.GoalID,
+			"target":      target,
+			"service":     service,
+			"user":        user,
+		}).Info("Created exploit intent for discovered credentials")
+
+		// Notify workers about the new exploit intent
+		a.notifyWorkers(ctx, []*core.Intent{intent})
 	}
 }
 
