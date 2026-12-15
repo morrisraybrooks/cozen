@@ -346,6 +346,11 @@ func (a *Agent) handleIntentFailed(ctx context.Context, msg core.Message) error 
 				}).Info("Retrying intent")
 			} else {
 				a.Logger.WithField("intent_id", intent.ID).Warn("Intent failed permanently")
+				
+				// LLM-driven pivot: If enabled, ask the LLM for alternative strategies
+				if a.config.EnableRetryPivot && a.config.LLMConfig.Enabled && a.LLMClient != nil {
+					go a.attemptLLMPivot(ctx, existing)
+				}
 			}
 			a.activeIntents[intent.ID] = existing
 			delete(a.assignedIntents, intent.ID)
@@ -353,6 +358,229 @@ func (a *Agent) handleIntentFailed(ctx context.Context, msg core.Message) error 
 		return nil
 	}
 	return fmt.Errorf("invalid intent in message")
+}
+
+// attemptLLMPivot uses the LLM to analyze a failed intent and suggest alternative strategies
+// This implements the AI learning/pivot capability
+func (a *Agent) attemptLLMPivot(ctx context.Context, intent *core.Intent) {
+	// Get pivot attempt count for this intent
+	pivotCount := a.pivotAttempts[intent.ID]
+	if pivotCount >= a.config.PivotAttempts {
+		a.Logger.WithField("intent_id", intent.ID).Debug("Max pivot attempts reached")
+		return
+	}
+	a.pivotAttempts[intent.ID] = pivotCount + 1
+
+	// Build context for the LLM
+	target := extractString(intent.Parameters, "target")
+	intentType := extractString(intent.Parameters, "type")
+	if intentType == "" {
+		intentType = intent.Title
+	}
+
+	// Get findings related to this target for context
+	findingsContext := a.getFindingsContextForTarget(ctx, target)
+
+	system := "You are a penetration testing AI assistant. Analyze the failed attempt and suggest alternative strategies. " +
+		"Consider: different credentials, different ports, different service types, timing variations, " +
+		"authentication bypass techniques, or service-specific exploitation methods. " +
+		"Return ONLY a JSON object with fields: {alternative_strategies: [array of strategy strings], priority_credentials: [array of credential objects], notes: string}. " +
+		"Do not include prose, only JSON."
+
+	user := fmt.Sprintf(`Failed intent: %s on %s. %s
+Known context about target: %s
+Suggest 3-5 alternative strategies to try.`,
+		intentType, target, intent.Description, findingsContext)
+
+	// Call LLM for pivot suggestions
+	resp, err := a.LLMClient.SendRequest(ctx, core.LLMRequest{
+		Model:       a.config.LLMConfig.Model,
+		Provider:    a.config.LLMConfig.Provider,
+		Messages: []core.LLMMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
+		},
+		MaxTokens:   a.config.LLMConfig.MaxTokens,
+		Temperature: a.config.LLMConfig.Temperature,
+	})
+	if err != nil {
+		a.Logger.WithError(err).WithField("intent_id", intent.ID).Warn("LLM pivot analysis failed")
+		return
+	}
+	
+	// Check if we got a valid response
+	if resp.Content == "" {
+		a.Logger.WithField("intent_id", intent.ID).Warn("LLM returned empty response")
+		return
+	}
+
+	// Parse the response (best-effort, don't fail if parsing fails)
+	var pivotData struct {
+		AlternativeStrategies []string           `json:"alternative_strategies"`
+		PriorityCredentials []map[string]string `json:"priority_credentials"`
+		Notes               string             `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(resp.Content), &pivotData); err != nil {
+		a.Logger.WithError(err).WithField("intent_id", intent.ID).Debug("Failed to parse LLM pivot response")
+		return
+	}
+
+	// Create new intents based on LLM suggestions
+	createdIntents := 0
+	for _, strategy := range pivotData.AlternativeStrategies {
+		// Create a new intent for this alternative strategy
+		newIntent := &core.Intent{
+			ID:          fmt.Sprintf("pivot_%s_%d", intent.ID, createdIntents),
+			GoalID:      intent.GoalID,
+			Title:       fmt.Sprintf("Pivot Strategy: %s", strategy),
+			Description: fmt.Sprintf("AI Pivot from failed %s: %s. Original: %s", intentType, strategy, intent.Description),
+			Priority:    8, // Slightly lower than original exploits
+			Status:      string(core.IntentStatusPending),
+			Parameters: map[string]interface{}{
+				"target":            target,
+				"type":              "general_assessment", // Will be refined
+				"pivot_from":        intent.ID,
+				"pivot_strategy":    strategy,
+				"ai_suggested":      true,
+				"original_type":     intentType,
+			},
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+
+		// Store the pivot intent
+		intentData := map[string]interface{}{
+			"id":          newIntent.ID,
+			"goal_id":     newIntent.GoalID,
+			"title":       newIntent.Title,
+			"description": newIntent.Description,
+			"priority":    newIntent.Priority,
+			"status":      newIntent.Status,
+			"parameters":  newIntent.Parameters,
+			"type":        "intent",
+			"intent_type": "general_assessment",
+			"created_at":  newIntent.CreatedAt.Format(time.RFC3339),
+			"updated_at":  newIntent.UpdatedAt.Format(time.RFC3339),
+		}
+		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
+			a.Logger.WithError(err).Warn("Failed to create pivot intent")
+			continue
+		}
+
+		a.activeIntents[newIntent.ID] = newIntent
+		createdIntents++
+		a.Logger.WithFields(logrus.Fields{
+			"intent_id":      newIntent.ID,
+			"pivot_from":     intent.ID,
+			"strategy":       strategy,
+			"pivot_count":    pivotCount + 1,
+		}).Info("Created AI pivot intent")
+	}
+
+	// Try priority credentials if suggested
+	for _, cred := range pivotData.PriorityCredentials {
+		user := cred["user"]
+		pass := cred["password"]
+		service := cred["service"]
+		if user != "" && pass != "" && service != "" {
+			// Create an exploit intent for this credential
+			intentID := fmt.Sprintf("pivot_cred_%s_%s_%s", intent.ID, target, user)
+			intentType := "service_exploit"
+			switch strings.ToLower(service) {
+			case "postgresql", "postgres", "mysql", "mariadb":
+				intentType = "database_exploit"
+			case "ssh":
+				intentType = "ssh_exploit"
+			}
+
+			newIntent := &core.Intent{
+				ID:          intentID,
+				GoalID:      intent.GoalID,
+				Title:       fmt.Sprintf("AI Pivot: Try %s:%s on %s", user, pass, target),
+				Description: fmt.Sprintf("AI-suggested credential pivot from failed %s", intent.ID),
+				Priority:    9,
+				Status:      string(core.IntentStatusPending),
+				Parameters: map[string]interface{}{
+					"target":      target,
+					"user":        user,
+					"pass":        pass,
+					"service":     service,
+					"type":        intentType,
+					"intent_type": intentType,
+					"target_type": "ip",
+					"pivot_from":  intent.ID,
+					"ai_suggested": true,
+				},
+				CreatedAt: time.Now(),
+				UpdatedAt: time.Now(),
+			}
+
+			intentData := map[string]interface{}{
+				"id":          newIntent.ID,
+				"goal_id":     newIntent.GoalID,
+				"title":       newIntent.Title,
+				"description": newIntent.Description,
+				"priority":    newIntent.Priority,
+				"status":      newIntent.Status,
+				"parameters":  newIntent.Parameters,
+				"type":        "intent",
+				"intent_type": intentType,
+				"created_at":  newIntent.CreatedAt.Format(time.RFC3339),
+				"updated_at":  newIntent.UpdatedAt.Format(time.RFC3339),
+			}
+			if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
+				a.Logger.WithError(err).Warn("Failed to create pivot credential intent")
+				continue
+			}
+
+			a.activeIntents[newIntent.ID] = newIntent
+			createdIntents++
+			a.Logger.WithFields(logrus.Fields{
+				"intent_id":  newIntent.ID,
+				"pivot_from": intent.ID,
+				"user":       user,
+				"service":    service,
+			}).Info("Created AI pivot credential intent")
+		}
+	}
+
+	if createdIntents > 0 {
+		a.Logger.WithFields(logrus.Fields{
+			"original_intent": intent.ID,
+			"new_intents":     createdIntents,
+			"notes":           pivotData.Notes,
+		}).Info("LLM pivot created new strategies")
+	}
+}
+
+// getFindingsContextForTarget builds a context string of findings for a target
+func (a *Agent) getFindingsContextForTarget(ctx context.Context, target string) string {
+	filters := map[string]interface{}{
+		"type":            "finding",
+		"affected_assets": target,
+	}
+	
+	findings, err := a.GraphClient.QueryNodes(ctx, filters, 50, 0)
+	if err != nil || len(findings) == 0 {
+		return "No previous findings for this target."
+	}
+
+	var sb strings.Builder
+	sb.WriteString("Previous findings: ")
+	for i, f := range findings {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		title := extractString(f.Data, "title")
+		category := extractString(f.Data, "category")
+		severity := extractString(f.Data, "severity")
+		if category != "" {
+			sb.WriteString(fmt.Sprintf("%s(%s:%s)", title, category, severity))
+		} else {
+			sb.WriteString(title)
+		}
+	}
+	return sb.String()
 }
 
 // handleGoalUpdate handles updates to goals
@@ -895,107 +1123,135 @@ func (a *Agent) notifyWorkers(ctx context.Context, intents []*core.Intent) {
 // createExploitIntentsFromFindings scans the knowledge graph for credential
 // findings from completed audit steps and creates exploit intents to use them.
 // This implements the "use the hole" functionality by chaining exploit steps
-// after audit steps.
+// after audit steps. It also implements AI learning by trying discovered
+// credentials on ALL targets with the same service type (cross-target sharing).
 func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 	// Don't create exploit intents if we've reached max active intents
 	if len(a.activeIntents) >= a.config.MaxActiveIntents {
 		return
 	}
 
-	// Query for credential nodes that haven't been exploited yet
-	credNodes, err := a.GraphClient.QueryNodes(ctx,
+	// Query for ALL credential nodes (both exploited and not) to implement learning
+	allCredNodes, err := a.GraphClient.QueryNodes(ctx,
 		map[string]interface{}{
-			"type":   string(core.NodeTypeCredential),
-			"status": "discovered",
+			"type": string(core.NodeTypeCredential),
 		}, 100, 0)
 	if err != nil {
 		a.Logger.WithError(err).Warn("Failed to query for credentials")
 		return
 	}
 
-	// Filter out already exploited credentials (can't use boolean in query)
+	// Separate into exploited and unexploited for logging
 	var unexploitedCreds []*core.Node
-	for _, credNode := range credNodes {
+	var exploitedCreds []*core.Node
+	for _, credNode := range allCredNodes {
 		// Check if the credential has been marked as exploited
-		if exploited, ok := credNode.Data["exploited"].(bool); ok && exploited {
-			continue
+		exploited := false
+		if e, ok := credNode.Data["exploited"].(bool); ok && e {
+			exploited = true
 		}
-		// Also check string representation
-		if exploitedStr, ok := credNode.Data["exploited"].(string); ok && exploitedStr == "true" {
-			continue
+		if eStr, ok := credNode.Data["exploited"].(string); ok && eStr == "true" {
+			exploited = true
 		}
-		unexploitedCreds = append(unexploitedCreds, credNode)
+		
+		if exploited {
+			exploitedCreds = append(exploitedCreds, credNode)
+		} else {
+			unexploitedCreds = append(unexploitedCreds, credNode)
+		}
 	}
 
-	if len(unexploitedCreds) == 0 {
+	// For AI learning: Also use successfully exploited credentials
+	// If a credential worked once, it's worth trying on other similar targets
+	credsToTry := unexploitedCreds
+	if a.config.EnableRetryPivot {
+		credsToTry = append(credsToTry, exploitedCreds...)
+	}
+
+	if len(credsToTry) == 0 {
 		return
 	}
 
-	a.Logger.WithField("count", len(unexploitedCreds)).Info("Found credentials to exploit")
-
-	// For each credential, create an exploit intent
-	for _, credNode := range unexploitedCreds {
-		target := extractString(credNode.Data, "target")
+	// For each credential, try it on the target where it was found,
+	// AND on all other targets with the same service type (cross-target learning)
+	for _, credNode := range credsToTry {
+		originalTarget := extractString(credNode.Data, "target")
 		service := extractString(credNode.Data, "service")
 		user := extractString(credNode.Data, "user")
 		pass := extractString(credNode.Data, "password")
-		goalID := extractString(credNode.Data, "goal_id")
+		originalGoalID := extractString(credNode.Data, "goal_id")
 
-		if target == "" || user == "" || pass == "" {
+		if originalTarget == "" || user == "" || pass == "" {
 			a.Logger.Warn("Credential node missing required fields")
 			continue
 		}
 
-		// Skip if we already have an exploit intent for this credential
-		// Query for any intent related to this goal and target
-		existingIntents, err := a.GraphClient.QueryNodes(ctx,
+		// Find all active goals that have this target or similar targets
+		// Query for all pending/active goals
+		goals, err := a.GraphClient.QueryNodes(ctx,
 			map[string]interface{}{
-				"type":    string(core.NodeTypeIntent),
-				"goal_id": goalID,
-				"target":  target,
+				"type": "goal",
+				"status": []string{"pending", "in_progress", "active"},
 			}, 100, 0)
 		if err != nil {
-			a.Logger.WithError(err).Warn("Failed to check for existing exploit intents")
+			a.Logger.WithError(err).Warn("Failed to query for active goals")
 			continue
 		}
 
-		// Check if any existing intent is already an exploit intent for this service
-		hasExploit := false
-		for _, intentNode := range existingIntents {
-			if intentType, ok := intentNode.Data["intent_type"].(string); ok {
-				if intentType == "database_exploit" || intentType == "ssh_exploit" || intentType == "service_exploit" {
-					// Check if it's for the same service
-					if svc, ok := intentNode.Data["service"].(string); ok && svc == service {
-						// Also check if the user matches
-						if u, ok := intentNode.Data["user"].(string); ok && u == user {
-							hasExploit = true
-							break
-						}
+		// For AI learning: Try this credential on ALL targets that have the same service
+		// This implements the "learn from one, apply to many" pattern
+		targetsToExploit := a.findTargetsWithService(ctx, service)
+		
+		// Always include the original target
+		if !containsString(targetsToExploit, originalTarget) {
+			targetsToExploit = append(targetsToExploit, originalTarget)
+		}
+
+		// For each target with this service, create an exploit intent
+		for _, target := range targetsToExploit {
+			// Check if we already have an exploit intent for this target+credential combo
+			if a.hasExploitIntentForTarget(ctx, target, user, service) {
+				continue
+			}
+
+			// Determine which goal to associate this with
+			// Try to find a goal for this target, or use the original goal
+			goalID := originalGoalID
+			for _, g := range goals {
+				if g.Data["id"].(string) != originalGoalID {
+					// Check if this goal targets the same IP
+					if g.Data["target"].(string) == target {
+						goalID = g.ID
+						break
 					}
 				}
 			}
-		}
-		if hasExploit {
-			continue
-		}
 
-		// Determine which exploit type to use based on service
-		intentType := "service_exploit"
-		switch strings.ToLower(service) {
-		case "postgresql", "postgres", "mysql", "mariadb":
-			intentType = "database_exploit"
-		case "ssh":
-			intentType = "ssh_exploit"
-		}
+			// Determine which exploit type to use based on service
+			intentType := "service_exploit"
+			switch strings.ToLower(service) {
+			case "postgresql", "postgres", "mysql", "mariadb":
+				intentType = "database_exploit"
+			case "ssh":
+				intentType = "ssh_exploit"
+			}
 
-		// Create exploit intent
-		intentID := fmt.Sprintf("exploit_%s_%s_%s", goalID, target, user)
-		intent := &core.Intent{
-			ID:          intentID,
-			GoalID:      goalID,
-			Title:       fmt.Sprintf("Exploit %s credentials on %s", service, target),
-			Description: fmt.Sprintf("Use discovered credentials (%s:%s) to access %s on %s", user, pass, service, target),
-			Priority:    10, // High priority - exploit confirmed vulnerabilities
+			// Create exploit intent
+			intentID := fmt.Sprintf("exploit_%s_%s_%s", goalID, target, user)
+			
+			// If this is cross-target learning, mark it as such in the description
+			description := fmt.Sprintf("Use discovered credentials (%s:%s) to access %s on %s", user, pass, service, target)
+			if target != originalTarget {
+				description = fmt.Sprintf("AI Learning: Apply known working credentials (%s:%s from %s) to %s on %s", 
+					user, pass, originalTarget, service, target)
+			}
+
+			intent := &core.Intent{
+				ID:          intentID,
+				GoalID:      goalID,
+				Title:       fmt.Sprintf("Exploit %s credentials on %s", service, target),
+				Description: description,
+				Priority:    10, // High priority - exploit confirmed vulnerabilities
 			Status:      string(core.IntentStatusPending),
 			Parameters: map[string]interface{}{
 				"target":  target,
@@ -1056,11 +1312,109 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 
 		// Notify workers about the new exploit intent
 		a.notifyWorkers(ctx, []*core.Intent{intent})
+		
+			// For cross-target learning, also log when we're applying known credentials
+			if target != originalTarget {
+				a.Logger.WithFields(logrus.Fields{
+					"original_target": originalTarget,
+					"new_target":      target,
+					"service":         service,
+					"user":            user,
+				}).Info("AI Learning: Applying known credentials to new target")
+			}
+		}
 	}
 
 	// Step 3: Check for successful exploit findings and create follow-up intents
 	// This implements the evidence feedback loop: exploitation -> lateral movement -> collection
 	a.createFollowupIntentsFromExploits(ctx)
+}
+
+// findTargetsWithService returns all targets that have the specified service running
+func (a *Agent) findTargetsWithService(ctx context.Context, service string) []string {
+	var targets []string
+	
+	// Query for findings related to this service
+	filters := map[string]interface{}{
+		"type": "finding",
+	}
+	
+	findings, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to query for findings")
+		return targets
+	}
+	
+	// Extract targets from findings that mention the service
+	for _, f := range findings {
+		// Check description for service mentions
+		if desc, ok := f.Data["description"].(string); ok {
+			if strings.Contains(strings.ToLower(desc), strings.ToLower(service)) {
+				if assets, ok := f.Data["affected_assets"].([]interface{}); ok {
+					for _, asset := range assets {
+						if assetStr, ok := asset.(string); ok {
+							if !containsString(targets, assetStr) {
+								targets = append(targets, assetStr)
+							}
+						}
+					}
+				}
+			}
+		}
+		// Also check title
+		if title, ok := f.Data["title"].(string); ok {
+			if strings.Contains(strings.ToLower(title), strings.ToLower(service)) {
+				if assets, ok := f.Data["affected_assets"].([]interface{}); ok {
+					for _, asset := range assets {
+						if assetStr, ok := asset.(string); ok {
+							if !containsString(targets, assetStr) {
+								targets = append(targets, assetStr)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	
+	return targets
+}
+
+// hasExploitIntentForTarget checks if an exploit intent already exists for a target+user+service combination
+func (a *Agent) hasExploitIntentForTarget(ctx context.Context, target, user, service string) bool {
+	filters := map[string]interface{}{
+		"type":    string(core.NodeTypeIntent),
+		"target":  target,
+		"user":    user,
+	}
+	
+	intents, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
+	if err != nil {
+		a.Logger.WithError(err).Warn("Failed to check for existing exploit intents")
+		return false
+	}
+	
+	for _, intent := range intents {
+		if intentType, ok := intent.Data["intent_type"].(string); ok {
+			if intentType == "database_exploit" || intentType == "ssh_exploit" || intentType == "service_exploit" {
+				if svc, ok := intent.Data["service"].(string); ok && svc == service {
+					return true
+				}
+			}
+		}
+	}
+	
+	return false
+}
+
+// containsString checks if a string slice contains a specific string
+func containsString(slice []string, item string) bool {
+	for _, s := range slice {
+		if s == item {
+			return true
+		}
+	}
+	return false
 }
 
 // createFollowupIntentsFromExploits creates follow-up intents (lateral_movement, collection)

@@ -1039,6 +1039,12 @@ func (a *Agent) OnMessage(ctx context.Context, msg core.Message) error {
 
 // Helper functions
 
+// isLocalTarget checks if the target is localhost/127.0.0.1
+func isLocalTarget(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "0.0.0.0"
+}
+
 // isFindingDuplicate checks if a finding with the same goal_id and title already exists
 func (a *Agent) isFindingDuplicate(ctx context.Context, goalID, title string) (bool, error) {
 	if goalID == "" || title == "" {
