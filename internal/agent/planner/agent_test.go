@@ -742,6 +742,48 @@ func TestParsePlanSteps(t *testing.T) {
 	}
 }
 
+// ministral-8b does not always return a bare JSON array. These are the real
+// shapes seen in the wild that used to fall back to keyword rules.
+func TestParsePlanSteps_Robust(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{
+			name: "object wrapper plan",
+			in:   `{"plan":[{"type":"exposure_audit","priority":1,"description":"a"},{"type":"vulnerability_scan","priority":2}]}`,
+			want: 2,
+		},
+		{
+			name: "object wrapper steps with prose",
+			in:   "Sure, here is the plan:\n{\"steps\": [{\"type\":\"credential_audit\",\"priority\":1}]}\nGood luck.",
+			want: 1,
+		},
+		{
+			name: "bare sequence no array brackets",
+			in:   "{\"type\":\"exposure_audit\",\"priority\":1,\"description\":\"a\"}\n{\"type\":\"credential_audit\",\"priority\":2,\"description\":\"b\"}",
+			want: 2,
+		},
+		{
+			name: "fenced bare sequence",
+			in:   "```json\n{\"type\":\"network_enumeration\",\"priority\":1}\n{\"type\":\"service_enumeration\",\"priority\":2}\n```",
+			want: 2,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			steps, err := parsePlanSteps(c.in)
+			if err != nil {
+				t.Fatalf("parsePlanSteps(%s): %v", c.name, err)
+			}
+			if len(steps) != c.want {
+				t.Fatalf("%s: got %d steps, want %d: %+v", c.name, len(steps), c.want, steps)
+			}
+		})
+	}
+}
+
 func TestCreateIntentsLLM_ValidPlan(t *testing.T) {
 	plan := `[{"type":"exposure_audit","priority":1,"description":"what's open"},
 	          {"type":"credential_audit","priority":2},

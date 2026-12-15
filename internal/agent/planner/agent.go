@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -51,12 +52,12 @@ type Config struct {
 	// LLM configuration for intent generation
 	LLMConfig LLMConfig
 	// Stop conditions
-	MaxTotalCycles    int           // Maximum number of planning cycles (0 = no limit)
-	MaxTotalCost      float64       // Maximum total cost (0 = no limit)
-	MaxTokenCount     int64         // Maximum total tokens used (0 = no limit)
-	SuccessThreshold  int           // Number of successful findings to consider goal complete
-	EnableRetryPivot  bool          // Enable retry and pivot logic
-	PivotAttempts     int           // Number of times to try variations before giving up
+	MaxTotalCycles   int     // Maximum number of planning cycles (0 = no limit)
+	MaxTotalCost     float64 // Maximum total cost (0 = no limit)
+	MaxTokenCount    int64   // Maximum total tokens used (0 = no limit)
+	SuccessThreshold int     // Number of successful findings to consider goal complete
+	EnableRetryPivot bool    // Enable retry and pivot logic
+	PivotAttempts    int     // Number of times to try variations before giving up
 }
 
 // LLMConfig holds LLM-specific configuration
@@ -346,7 +347,7 @@ func (a *Agent) handleIntentFailed(ctx context.Context, msg core.Message) error 
 				}).Info("Retrying intent")
 			} else {
 				a.Logger.WithField("intent_id", intent.ID).Warn("Intent failed permanently")
-				
+
 				// LLM-driven pivot: If enabled, ask the LLM for alternative strategies
 				if a.config.EnableRetryPivot && a.config.LLMConfig.Enabled && a.LLMClient != nil {
 					go a.attemptLLMPivot(ctx, existing)
@@ -394,8 +395,8 @@ Suggest 3-5 alternative strategies to try.`,
 
 	// Call LLM for pivot suggestions
 	resp, err := a.LLMClient.SendRequest(ctx, core.LLMRequest{
-		Model:       a.config.LLMConfig.Model,
-		Provider:    a.config.LLMConfig.Provider,
+		Model:    a.config.LLMConfig.Model,
+		Provider: a.config.LLMConfig.Provider,
 		Messages: []core.LLMMessage{
 			{Role: "system", Content: system},
 			{Role: "user", Content: user},
@@ -407,7 +408,7 @@ Suggest 3-5 alternative strategies to try.`,
 		a.Logger.WithError(err).WithField("intent_id", intent.ID).Warn("LLM pivot analysis failed")
 		return
 	}
-	
+
 	// Check if we got a valid response
 	if resp.Content == "" {
 		a.Logger.WithField("intent_id", intent.ID).Warn("LLM returned empty response")
@@ -416,9 +417,9 @@ Suggest 3-5 alternative strategies to try.`,
 
 	// Parse the response (best-effort, don't fail if parsing fails)
 	var pivotData struct {
-		AlternativeStrategies []string           `json:"alternative_strategies"`
-		PriorityCredentials []map[string]string `json:"priority_credentials"`
-		Notes               string             `json:"notes"`
+		AlternativeStrategies []string            `json:"alternative_strategies"`
+		PriorityCredentials   []map[string]string `json:"priority_credentials"`
+		Notes                 string              `json:"notes"`
 	}
 	if err := json.Unmarshal([]byte(resp.Content), &pivotData); err != nil {
 		a.Logger.WithError(err).WithField("intent_id", intent.ID).Debug("Failed to parse LLM pivot response")
@@ -437,12 +438,12 @@ Suggest 3-5 alternative strategies to try.`,
 			Priority:    8, // Slightly lower than original exploits
 			Status:      string(core.IntentStatusPending),
 			Parameters: map[string]interface{}{
-				"target":            target,
-				"type":              "general_assessment", // Will be refined
-				"pivot_from":        intent.ID,
-				"pivot_strategy":    strategy,
-				"ai_suggested":      true,
-				"original_type":     intentType,
+				"target":         target,
+				"type":           "general_assessment", // Will be refined
+				"pivot_from":     intent.ID,
+				"pivot_strategy": strategy,
+				"ai_suggested":   true,
+				"original_type":  intentType,
 			},
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
@@ -470,10 +471,10 @@ Suggest 3-5 alternative strategies to try.`,
 		a.activeIntents[newIntent.ID] = newIntent
 		createdIntents++
 		a.Logger.WithFields(logrus.Fields{
-			"intent_id":      newIntent.ID,
-			"pivot_from":     intent.ID,
-			"strategy":       strategy,
-			"pivot_count":    pivotCount + 1,
+			"intent_id":   newIntent.ID,
+			"pivot_from":  intent.ID,
+			"strategy":    strategy,
+			"pivot_count": pivotCount + 1,
 		}).Info("Created AI pivot intent")
 	}
 
@@ -501,14 +502,14 @@ Suggest 3-5 alternative strategies to try.`,
 				Priority:    9,
 				Status:      string(core.IntentStatusPending),
 				Parameters: map[string]interface{}{
-					"target":      target,
-					"user":        user,
-					"pass":        pass,
-					"service":     service,
-					"type":        intentType,
-					"intent_type": intentType,
-					"target_type": "ip",
-					"pivot_from":  intent.ID,
+					"target":       target,
+					"user":         user,
+					"pass":         pass,
+					"service":      service,
+					"type":         intentType,
+					"intent_type":  intentType,
+					"target_type":  "ip",
+					"pivot_from":   intent.ID,
 					"ai_suggested": true,
 				},
 				CreatedAt: time.Now(),
@@ -559,7 +560,7 @@ func (a *Agent) getFindingsContextForTarget(ctx context.Context, target string) 
 		"type":            "finding",
 		"affected_assets": target,
 	}
-	
+
 	findings, err := a.GraphClient.QueryNodes(ctx, filters, 50, 0)
 	if err != nil || len(findings) == 0 {
 		return "No previous findings for this target."
@@ -803,20 +804,20 @@ var allowedIntentTypes = map[string]string{
 	"web_recon":           "Web Reconnaissance",
 	"defense_probe":       "Defense Probing",
 	// Phase 2: Scanning & Assessment
-	"vulnerability_scan":  "Vulnerability Scan",
-	"web_testing":         "Web Testing",
-	"exposure_audit":      "Exposure Audit",
+	"vulnerability_scan": "Vulnerability Scan",
+	"web_testing":        "Web Testing",
+	"exposure_audit":     "Exposure Audit",
 	// Phase 3: Access
-	"credential_audit":    "Credential Audit",
-	"access_attempt":      "Access Attempt",
+	"credential_audit": "Credential Audit",
+	"access_attempt":   "Access Attempt",
 	// Phase 4: Discovery (Post-exploitation)
-	"lateral_movement":    "Lateral Movement",
-	"collection":          "Collection",
+	"lateral_movement": "Lateral Movement",
+	"collection":       "Collection",
 	// Phase 5: Exploitation (act on findings)
-	"general_assessment":  "General Assessment",
-	"database_exploit":    "Database Exploitation",
-	"ssh_exploit":         "SSH Exploitation",
-	"service_exploit":     "Service Exploitation",
+	"general_assessment": "General Assessment",
+	"database_exploit":   "Database Exploitation",
+	"ssh_exploit":        "SSH Exploitation",
+	"service_exploit":    "Service Exploitation",
 }
 
 // llmPlanStep is one step the model returns.
@@ -902,19 +903,65 @@ func (a *Agent) createIntentsLLM(ctx context.Context, goal *core.Goal) ([]*core.
 	return intents, nil
 }
 
-// parsePlanSteps extracts the JSON array of steps from a model reply,
-// tolerating ```json fences and leading/trailing prose.
+// planStepWrapper matches the object shapes a model may wrap the array in,
+// e.g. {"plan":[...]} or {"steps":[...]}.
+type planStepWrapper struct {
+	Plan    []llmPlanStep `json:"plan"`
+	Steps   []llmPlanStep `json:"steps"`
+	Intents []llmPlanStep `json:"intents"`
+	Tasks   []llmPlanStep `json:"tasks"`
+}
+
+// jsonObjectRe matches a single flat JSON object (no nested braces), which is
+// what each plan step is. Used to recover a bare sequence of objects.
+var jsonObjectRe = regexp.MustCompile(`\{[^{}]*\}`)
+
+// parsePlanSteps extracts the plan steps from a model reply. It tolerates
+// ```json fences and surrounding prose, and accepts three shapes, because
+// ministral-8b does not reliably return a bare array:
+//  1. a JSON array:                 [ {...}, {...} ]
+//  2. an object wrapping the array: {"plan":[ {...} ]}
+//  3. a bare sequence of objects:   {...}\n{...}  (no array brackets)
 func parsePlanSteps(content string) ([]llmPlanStep, error) {
-	start := strings.Index(content, "[")
-	end := strings.LastIndex(content, "]")
-	if start < 0 || end < 0 || end <= start {
-		return nil, fmt.Errorf("no JSON array found in reply")
+	cleaned := strings.NewReplacer("```json", "", "```JSON", "", "```", "").Replace(content)
+
+	// 1. A JSON array, possibly surrounded by prose.
+	if start := strings.Index(cleaned, "["); start >= 0 {
+		if end := strings.LastIndex(cleaned, "]"); end > start {
+			var steps []llmPlanStep
+			if err := json.Unmarshal([]byte(cleaned[start:end+1]), &steps); err == nil && len(steps) > 0 {
+				return steps, nil
+			}
+		}
 	}
+
+	// 2. An object that wraps the array, e.g. {"plan":[...]}.
+	if start := strings.Index(cleaned, "{"); start >= 0 {
+		if end := strings.LastIndex(cleaned, "}"); end > start {
+			var w planStepWrapper
+			if err := json.Unmarshal([]byte(cleaned[start:end+1]), &w); err == nil {
+				for _, s := range [][]llmPlanStep{w.Plan, w.Steps, w.Intents, w.Tasks} {
+					if len(s) > 0 {
+						return s, nil
+					}
+				}
+			}
+		}
+	}
+
+	// 3. A bare sequence of flat objects with no array brackets.
 	var steps []llmPlanStep
-	if err := json.Unmarshal([]byte(content[start:end+1]), &steps); err != nil {
-		return nil, err
+	for _, m := range jsonObjectRe.FindAllString(cleaned, -1) {
+		var s llmPlanStep
+		if err := json.Unmarshal([]byte(m), &s); err == nil && strings.TrimSpace(s.Type) != "" {
+			steps = append(steps, s)
+		}
 	}
-	return steps, nil
+	if len(steps) > 0 {
+		return steps, nil
+	}
+
+	return nil, fmt.Errorf("no JSON plan found in reply")
 }
 
 // createIntentsRuleBased creates intents using predefined rules
@@ -1155,7 +1202,7 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 		if eStr, ok := credNode.Data["exploited"].(string); ok && eStr == "true" {
 			exploited = true
 		}
-		
+
 		if exploited {
 			exploitedCreds = append(exploitedCreds, credNode)
 		} else {
@@ -1202,7 +1249,7 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 		// For AI learning: Try this credential on ALL targets that have the same service
 		// This implements the "learn from one, apply to many" pattern
 		targetsToExploit := a.findTargetsWithService(ctx, service)
-		
+
 		// Always include the original target
 		if !containsString(targetsToExploit, originalTarget) {
 			targetsToExploit = append(targetsToExploit, originalTarget)
@@ -1242,11 +1289,11 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 
 			// Create exploit intent
 			intentID := fmt.Sprintf("exploit_%s_%s_%s", goalID, target, user)
-			
+
 			// If this is cross-target learning, mark it as such in the description
 			description := fmt.Sprintf("Use discovered credentials (%s:%s) to access %s on %s", user, pass, service, target)
 			if target != originalTarget {
-				description = fmt.Sprintf("AI Learning: Apply known working credentials (%s:%s from %s) to %s on %s", 
+				description = fmt.Sprintf("AI Learning: Apply known working credentials (%s:%s from %s) to %s on %s",
 					user, pass, originalTarget, service, target)
 			}
 
@@ -1256,67 +1303,67 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 				Title:       fmt.Sprintf("Exploit %s credentials on %s", service, target),
 				Description: description,
 				Priority:    10, // High priority - exploit confirmed vulnerabilities
-			Status:      string(core.IntentStatusPending),
-			Parameters: map[string]interface{}{
-				"target":  target,
-				"user":    user,
-				"pass":    pass,
-				"service": service,
-				// The worker reads the step type from Parameters["type"] and
-				// the target kind from Parameters["target_type"] (see
-				// createTaskFromIntent / mapIntentToCommand). Using
-				// "intent_type" here left "type" empty, so every exploit
-				// intent died with `unknown intent type: ""`, and omitting
-				// target_type made mapDatabaseExploit reject it. Set both.
-				"type":        intentType,
+				Status:      string(core.IntentStatusPending),
+				Parameters: map[string]interface{}{
+					"target":  target,
+					"user":    user,
+					"pass":    pass,
+					"service": service,
+					// The worker reads the step type from Parameters["type"] and
+					// the target kind from Parameters["target_type"] (see
+					// createTaskFromIntent / mapIntentToCommand). Using
+					// "intent_type" here left "type" empty, so every exploit
+					// intent died with `unknown intent type: ""`, and omitting
+					// target_type made mapDatabaseExploit reject it. Set both.
+					"type":        intentType,
+					"intent_type": intentType,
+					"target_type": "ip",
+				},
+				CreatedAt: time.Now(),
+				UpdatedAt: time.Now(),
+			}
+
+			// Store the intent in the graph
+			intentData := map[string]interface{}{
+				"id":          intent.ID,
+				"goal_id":     intent.GoalID,
+				"title":       intent.Title,
+				"description": intent.Description,
+				"priority":    intent.Priority,
+				"status":      intent.Status,
+				"parameters":  intent.Parameters,
+				"type":        "intent",
 				"intent_type": intentType,
-				"target_type": "ip",
-			},
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
+				"created_at":  intent.CreatedAt.Format(time.RFC3339),
+				"updated_at":  intent.UpdatedAt.Format(time.RFC3339),
+			}
+			if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
+				a.Logger.WithError(err).Warn("Failed to create exploit intent")
+				continue
+			}
 
-		// Store the intent in the graph
-		intentData := map[string]interface{}{
-			"id":          intent.ID,
-			"goal_id":     intent.GoalID,
-			"title":       intent.Title,
-			"description": intent.Description,
-			"priority":    intent.Priority,
-			"status":      intent.Status,
-			"parameters":  intent.Parameters,
-			"type":        "intent",
-			"intent_type": intentType,
-			"created_at":  intent.CreatedAt.Format(time.RFC3339),
-			"updated_at":  intent.UpdatedAt.Format(time.RFC3339),
-		}
-		if _, err := a.GraphClient.CreateNode(ctx, string(core.NodeTypeIntent), intentData); err != nil {
-			a.Logger.WithError(err).Warn("Failed to create exploit intent")
-			continue
-		}
+			// Mark the credential as exploited
+			credNode.Data["exploited"] = true
+			credNode.Data["exploited_at"] = time.Now().Format(time.RFC3339)
+			credNode.Data["exploit_intent_id"] = intent.ID
+			if _, err := a.GraphClient.UpdateNode(ctx, credNode.ID, credNode.Data); err != nil {
+				a.Logger.WithError(err).Warn("Failed to mark credential as exploited")
+				// Don't fail - the intent was created
+			}
 
-		// Mark the credential as exploited
-		credNode.Data["exploited"] = true
-		credNode.Data["exploited_at"] = time.Now().Format(time.RFC3339)
-		credNode.Data["exploit_intent_id"] = intent.ID
-		if _, err := a.GraphClient.UpdateNode(ctx, credNode.ID, credNode.Data); err != nil {
-			a.Logger.WithError(err).Warn("Failed to mark credential as exploited")
-			// Don't fail - the intent was created
-		}
+			// Add to active intents tracking
+			a.activeIntents[intent.ID] = intent
+			a.Logger.WithFields(logrus.Fields{
+				"intent_id": intent.ID,
+				"goal_id":   intent.GoalID,
+				"target":    target,
+				"service":   service,
+				"user":      user,
+			}).Info("Created exploit intent for discovered credentials")
 
-		// Add to active intents tracking
-		a.activeIntents[intent.ID] = intent
-		a.Logger.WithFields(logrus.Fields{
-			"intent_id": intent.ID,
-			"goal_id":   intent.GoalID,
-			"target":    target,
-			"service":   service,
-			"user":      user,
-		}).Info("Created exploit intent for discovered credentials")
+			// Notify workers about the new exploit intent
+			a.notifyWorkers(ctx, []*core.Intent{intent})
 
-		// Notify workers about the new exploit intent
-		a.notifyWorkers(ctx, []*core.Intent{intent})
-		
 			// For cross-target learning, also log when we're applying known credentials
 			if target != originalTarget {
 				a.Logger.WithFields(logrus.Fields{
@@ -1337,18 +1384,18 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 // findTargetsWithService returns all targets that have the specified service running
 func (a *Agent) findTargetsWithService(ctx context.Context, service string) []string {
 	var targets []string
-	
+
 	// Query for findings related to this service
 	filters := map[string]interface{}{
 		"type": "finding",
 	}
-	
+
 	findings, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
 	if err != nil {
 		a.Logger.WithError(err).Warn("Failed to query for findings")
 		return targets
 	}
-	
+
 	// Extract targets from findings that mention the service
 	for _, f := range findings {
 		// Check description for service mentions
@@ -1380,24 +1427,24 @@ func (a *Agent) findTargetsWithService(ctx context.Context, service string) []st
 			}
 		}
 	}
-	
+
 	return targets
 }
 
 // hasExploitIntentForTarget checks if an exploit intent already exists for a target+user+service combination
 func (a *Agent) hasExploitIntentForTarget(ctx context.Context, target, user, service string) bool {
 	filters := map[string]interface{}{
-		"type":    string(core.NodeTypeIntent),
-		"target":  target,
-		"user":    user,
+		"type":   string(core.NodeTypeIntent),
+		"target": target,
+		"user":   user,
 	}
-	
+
 	intents, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
 	if err != nil {
 		a.Logger.WithError(err).Warn("Failed to check for existing exploit intents")
 		return false
 	}
-	
+
 	for _, intent := range intents {
 		if intentType, ok := intent.Data["intent_type"].(string); ok {
 			if intentType == "database_exploit" || intentType == "ssh_exploit" || intentType == "service_exploit" {
@@ -1407,7 +1454,7 @@ func (a *Agent) hasExploitIntentForTarget(ctx context.Context, target, user, ser
 			}
 		}
 	}
-	
+
 	return false
 }
 
@@ -1431,9 +1478,9 @@ func (a *Agent) createFollowupIntentsFromExploits(ctx context.Context) {
 
 	// Query for successful exploit findings
 	filters := map[string]interface{}{
-		"type":    "finding",
+		"type":     "finding",
 		"category": "exploitation",
-		"status":  "success",
+		"status":   "success",
 	}
 
 	findings, err := a.GraphClient.QueryNodes(ctx, filters, 100, 0)
@@ -1446,9 +1493,9 @@ func (a *Agent) createFollowupIntentsFromExploits(ctx context.Context) {
 		// Also check for completed exploit intents that might not have findings yet
 		intents, err := a.GraphClient.QueryNodes(ctx,
 			map[string]interface{}{
-				"type":    string(core.NodeTypeIntent),
-				"status":  string(core.IntentStatusCompleted),
-				"title":   "Exploit",
+				"type":   string(core.NodeTypeIntent),
+				"status": string(core.IntentStatusCompleted),
+				"title":  "Exploit",
 			}, 100, 0)
 		if err != nil {
 			a.Logger.WithError(err).Warn("Failed to query for completed exploit intents")
