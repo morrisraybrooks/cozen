@@ -152,6 +152,12 @@ func (a *Agent) processIntents(ctx context.Context, stopChan <-chan struct{}) {
 					a.currentTask = nil
 					a.isBusy = false
 					a.mu.Unlock()
+				} else {
+					// No intent was available to claim. Without a pause here
+					// the select's default case loops with no blocking, so an
+					// idle worker pegs a CPU core (three idle workers burned
+					// ~70% CPU for hours). Back off until the next poll.
+					time.Sleep(500 * time.Millisecond)
 				}
 			} else {
 				// Busy, wait for completion
@@ -358,9 +364,42 @@ func (a *Agent) mapIntentToCommand(intentType, target, targetType string) (strin
 		return a.mapWebTesting(target, targetType)
 	case "general_assessment":
 		return a.mapGeneralAssessment(target, targetType)
+	case "exposure_audit":
+		return a.mapExposureAudit(target, targetType)
+	case "credential_audit":
+		return a.mapCredentialAudit(target, targetType)
 	default:
 		return "", "", fmt.Errorf("unknown intent type: %s", intentType)
 	}
+}
+
+// mapExposureAudit checks which services on the host Cozen runs on are
+// listening on a routable address instead of loopback. This catches the
+// "open to the whole LAN" holes a remote port scan cannot distinguish.
+func (a *Agent) mapExposureAudit(target, targetType string) (string, string, error) {
+	return "ss", "ss -tlnH", nil
+}
+
+// mapCredentialAudit tries a short list of default/weak credential PAIRS,
+// one try each (brute.mode=creds, firstonly, no retries), against common
+// authenticated services. It is a default-credential check, not a
+// wordlist brute-force, to avoid account lockouts.
+func (a *Agent) mapCredentialAudit(target, targetType string) (string, string, error) {
+	if targetType != "ip" && targetType != "domain" {
+		return "", "", fmt.Errorf("unsupported target type for credential audit: %s", targetType)
+	}
+	creds := strings.Join([]string{
+		"postgres/postgres", "postgres/", "postgres/password",
+		"cozen/cozen", "root/root", "root/toor", "root/",
+		"admin/admin", "admin/password", "admin/",
+		"mysql/mysql", "mysql/", "redis/redis", "user/user",
+	}, `\n`)
+	cmd := fmt.Sprintf(
+		`printf '%s\n' > creds.txt && nmap -Pn -sV `+
+			`--script "pgsql-brute,mysql-brute,ssh-brute,ftp-anon,mongodb-brute,redis-brute" `+
+			`--script-args "brute.mode=creds,brute.credfile=creds.txt,brute.firstonly,brute.retries=0,brute.threads=1" %s`,
+		creds, target)
+	return "nmap", cmd, nil
 }
 
 // mapVulnerabilityScan maps vulnerability scan intent to command
@@ -718,6 +757,12 @@ func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result 
 	switch result.ToolName {
 	case "nmap":
 		findings = parseNmapFindings(result.Stdout, target, intent.GoalID, worker)
+		// A credential_audit also runs nmap; its NSE output is parsed here
+		// too. The cred parser only emits on accepted logins, so running it
+		// on an ordinary scan is harmless.
+		findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
+	case "ss":
+		findings = parseExposureFindings(result.Stdout, target, intent.GoalID, worker)
 	default:
 		// Unknown tool: nothing to parse yet.
 		return
