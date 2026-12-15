@@ -115,13 +115,11 @@ func TestMapCredentialAndExposure(t *testing.T) {
 		t.Fatalf("exposure map wrong: %q %q %v", tool, cmd, err)
 	}
 	tool, cmd, err = a.mapCredentialAudit("192.168.0.169", "ip")
-	if err != nil || tool != "nmap" {
+	if err != nil || tool != "credprobe" {
 		t.Fatalf("cred map wrong tool: %q %v", tool, err)
 	}
-	for _, want := range []string{"brute.mode=creds", "brute.firstonly", "creds.txt", "192.168.0.169", "pgsql-brute"} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("cred cmd missing %q: %s", want, cmd)
-		}
+	if !strings.Contains(cmd, "192.168.0.169") {
+		t.Errorf("cred cmd missing target: %s", cmd)
 	}
 	if _, _, err := a.mapCredentialAudit("http://x", "url"); err == nil {
 		t.Error("credential audit should reject url targets")

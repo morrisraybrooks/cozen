@@ -388,24 +388,23 @@ func (a *Agent) mapCredentialAudit(target, targetType string) (string, string, e
 	if targetType != "ip" && targetType != "domain" {
 		return "", "", fmt.Errorf("unsupported target type for credential audit: %s", targetType)
 	}
-	creds := strings.Join([]string{
-		"postgres/postgres", "postgres/", "postgres/password",
-		"cozen/cozen", "root/root", "root/toor", "root/",
-		"admin/admin", "admin/password", "admin/",
-		"mysql/mysql", "mysql/", "redis/redis", "user/user",
-	}, `\n`)
-	cmd := fmt.Sprintf(
-		`printf '%s\n' > creds.txt && nmap -Pn -sV `+
-			`--script "pgsql-brute,mysql-brute,ssh-brute,ftp-anon,mongodb-brute,redis-brute" `+
-			`--script-args "brute.mode=creds,brute.credfile=creds.txt,brute.firstonly,brute.retries=0,brute.threads=1" %s`,
-		creds, target)
-	return "nmap", cmd, nil
+	// Use the native credential probe (see credprobe.go) instead of an nmap
+	// brute. nmap's pgsql-brute is crippled by PostgreSQL's SCRAM auth -- a
+	// single-port run took over 90s and the full scan was killed at the
+	// 120s timeout before it could report the cracked login. The native
+	// probe cracks a weak PostgreSQL login in well under a second.
+	return "credprobe", "probe default credentials on " + target, nil
 }
 
 // mapVulnerabilityScan maps vulnerability scan intent to command
 func (a *Agent) mapVulnerabilityScan(target, targetType string) (string, string, error) {
 	if targetType == "ip" || targetType == "domain" {
-		return "nmap", fmt.Sprintf("nmap -sV -sC -p- --script vuln %s", target), nil
+		// Scope to the 1000 most common ports instead of all 65535 (-p-).
+		// The full-port + vuln-script scan ran for minutes and was killed at
+		// the tool timeout before it reported anything; the common-port scan
+		// finishes inside the budget and still covers the services that
+		// matter. -T4 keeps it moving.
+		return "nmap", fmt.Sprintf("nmap -sV --script vuln --top-ports 1000 -T4 %s", target), nil
 	}
 	if targetType == "url" {
 		return "nikto", fmt.Sprintf("nikto -h %s", target), nil
@@ -466,6 +465,28 @@ func (a *Agent) executeTask(ctx context.Context, task *core.Task) (*core.ToolRes
 		return nil, fmt.Errorf("tool and command must be specified")
 	}
 
+	// credprobe is an internal tool, not a shell command: run the native
+	// credential probe directly. It tries a few default logins with real
+	// protocol clients, so it finishes in a second or two instead of timing
+	// out the way the old nmap brute did.
+	if tool == "credprobe" {
+		target := extractString(task.Payload, "target")
+		start := time.Now()
+		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		hits := runCredentialProbe(probeCtx, target)
+		end := time.Now()
+		return &core.ToolResult{
+			ToolName:    "credprobe",
+			Command:     command,
+			ExitCode:    0,
+			Stdout:      formatProbeOutput(hits),
+			Duration:    end.Sub(start),
+			StartedAt:   start,
+			CompletedAt: end,
+		}, nil
+	}
+
 	// Get timeout for this tool
 	timeout := a.config.ToolTimeouts["default"]
 	if t, ok := a.config.ToolTimeouts[tool]; ok {
@@ -496,8 +517,10 @@ func (a *Agent) executeTask(ctx context.Context, task *core.Task) (*core.ToolRes
 	err = cmd.Run()
 	endTime := time.Now()
 
-	// Handle timeout
-	if ctx.Err() == context.DeadlineExceeded {
+	// Handle timeout. Check the per-tool timeout context, not the parent:
+	// when a tool outran its own budget the parent ctx is still live, so the
+	// old check here missed it and the kill surfaced as "signal: killed".
+	if ctxWithTimeout.Err() == context.DeadlineExceeded {
 		return &core.ToolResult{
 			ToolName:    tool,
 			Command:     command,
@@ -743,28 +766,65 @@ func errorToString(err error) string {
 	return err.Error()
 }
 
+// isTimeoutError reports whether a tool result's error string describes the
+// tool being stopped at its time limit, however it surfaced ("execution
+// timed out" from the deadline path, "signal: killed" when the context
+// killed the process).
+func isTimeoutError(errStr string) bool {
+	s := strings.ToLower(errStr)
+	return strings.Contains(s, "timed out") || strings.Contains(s, "signal: killed")
+}
+
 // recordFindings parses a tool result into findings and stores each as a
 // node in the graph, tagged with the goal so the Reporter can compile them.
 // It is best-effort and never fails the task.
 func (a *Agent) recordFindings(ctx context.Context, intent *core.Intent, result *core.ToolResult) {
-	if result == nil || result.Stdout == "" {
+	if result == nil {
 		return
 	}
 	target := extractString(intent.Parameters, "target")
 	worker := fmt.Sprintf("worker-%d", a.workerID)
 
 	var findings []*core.Finding
-	switch result.ToolName {
-	case "nmap":
-		findings = parseNmapFindings(result.Stdout, target, intent.GoalID, worker)
-		// A credential_audit also runs nmap; its NSE output is parsed here
-		// too. The cred parser only emits on accepted logins, so running it
-		// on an ordinary scan is harmless.
-		findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
-	case "ss":
-		findings = parseExposureFindings(result.Stdout, target, intent.GoalID, worker)
-	default:
-		// Unknown tool: nothing to parse yet.
+
+	// A scan cut short by its timeout parses to nothing and would otherwise
+	// look like a clean "no findings". Record it so the report says plainly
+	// that this step was incomplete rather than silently dropping it.
+	if isTimeoutError(result.Error) {
+		now := time.Now()
+		findings = append(findings, &core.Finding{
+			Title:          fmt.Sprintf("Scan incomplete: %s step timed out", result.ToolName),
+			Severity:       "info",
+			Status:         "incomplete",
+			Category:       "scan",
+			Description:    fmt.Sprintf("The %s step against %s hit its time limit and was stopped, so its results are incomplete. Re-run it with a longer timeout or a narrower scope before trusting a clean result.", result.ToolName, target),
+			GoalID:         intent.GoalID,
+			DiscoveredBy:   worker,
+			AffectedAssets: []string{target},
+			DiscoveredAt:   now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}
+
+	if result.Stdout != "" {
+		switch result.ToolName {
+		case "nmap":
+			findings = append(findings, parseNmapFindings(result.Stdout, target, intent.GoalID, worker)...)
+			// A credential_audit also runs nmap; its NSE output is parsed
+			// here too. The cred parser only emits on accepted logins, so
+			// running it on an ordinary scan is harmless.
+			findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
+		case "credprobe":
+			// The probe emits the same "Valid credentials" lines the nmap
+			// parser reads, so one parser serves both.
+			findings = append(findings, parseCredentialFindings(result.Stdout, target, intent.GoalID, worker)...)
+		case "ss":
+			findings = append(findings, parseExposureFindings(result.Stdout, target, intent.GoalID, worker)...)
+		}
+	}
+
+	if len(findings) == 0 {
 		return
 	}
 

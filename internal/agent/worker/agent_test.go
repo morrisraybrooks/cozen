@@ -296,7 +296,7 @@ func TestMapIntentToCommand(t *testing.T) {
 			target:     "192.168.1.1",
 			targetType: "ip",
 			wantTool:   "nmap",
-			wantPrefix: "nmap -sV -sC -p- --script vuln",
+			wantPrefix: "nmap -sV --script vuln --top-ports 1000",
 		},
 		{
 			name:       "network_enumeration_domain",

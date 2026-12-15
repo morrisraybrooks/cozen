@@ -21,13 +21,13 @@ proxy:
 
 agents:
   worker_count: 3
-  max_intents_per_cycle: 4
+  max_intents_per_cycle: 8
   cycle_interval: 10s
   cycle_interval_seconds: 10
   
   tool_timeouts:
     default: 30s
-    nmap: 120s
+    nmap: 300s
     metasploit: 300s
     
   llm_endpoints:
