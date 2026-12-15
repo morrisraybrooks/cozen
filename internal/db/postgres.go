@@ -186,6 +186,11 @@ func RunMigrations(conn *Connection, cfg DatabaseConfig) error {
 			`,
 			down: `DROP TABLE IF EXISTS agent_states; DROP TYPE IF EXISTS agent_status; DROP TYPE IF EXISTS agent_type;`,
 		},
+		// NOTE: Migrations 004-006 create dedicated tables for tasks, intents, and goals.
+		// However, the current code uses the generic 'nodes' table with type discriminators
+		// (type='intent', type='task', type='goal'). These tables are kept for potential
+		// future use or as an alternative schema design. The two approaches should not be
+		// mixed in the same deployment.
 		{
 			version: "004_create_tasks_table",
 			up: `
@@ -222,6 +227,7 @@ func RunMigrations(conn *Connection, cfg DatabaseConfig) error {
 			`,
 			down: `DROP TABLE IF EXISTS tasks; DROP TYPE IF EXISTS task_status;`,
 		},
+		// Intent table - see note at migration 004
 		{
 			version: "005_create_intents_table",
 			up: `
@@ -245,6 +251,7 @@ func RunMigrations(conn *Connection, cfg DatabaseConfig) error {
 			`,
 			down: `DROP TABLE IF EXISTS intents;`,
 		},
+		// Goal table - see note at migration 004
 		{
 			version: "006_create_goals_table",
 			up: `

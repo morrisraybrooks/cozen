@@ -488,8 +488,13 @@ func (a *Agent) createIntentsForGoalLocked(ctx context.Context, goal *core.Goal)
 // enumeration and exploitation still gets the access probing a real audit
 // needs. It appends the step only when it is missing.
 func (a *Agent) ensureBaselineSteps(goal *core.Goal, intents []*core.Intent) []*core.Intent {
+	// Priority 1 so the audit sorts to the front of the batch and survives
+	// the per-cycle cap in finalizeAndStore. A credential audit already in
+	// the plan is BOOSTED to priority 1 too: the model often scheduled it
+	// last, where the cap then dropped it, so the access probing never ran.
 	for _, in := range intents {
 		if extractString(in.Parameters, "type") == "credential_audit" {
+			in.Priority = 1
 			return intents
 		}
 	}
@@ -498,10 +503,9 @@ func (a *Agent) ensureBaselineSteps(goal *core.Goal, intents []*core.Intent) []*
 	if targetType != "ip" && targetType != "domain" {
 		return intents // credential audit only supports ip/domain targets
 	}
-	priority := len(intents) + 1
 	audit := createIntent(goal.ID, "Credential Audit",
 		fmt.Sprintf("Probe default credentials and unauthenticated service access on %s", target),
-		priority, target, targetType)
+		1, target, targetType)
 	return append(intents, audit)
 }
 

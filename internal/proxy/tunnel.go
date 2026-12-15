@@ -301,16 +301,23 @@ func tryDecodeTLS(data []byte, direction string) (protocol string, version strin
 	return protocol, version
 }
 
-// DecryptTLS is a placeholder for future TLS decryption
-// This would require session key extraction which is complex
+// DecryptTLS attempts to decrypt pre-captured TLS traffic.
+// 
+// NOTE: This function cannot decrypt TLS traffic without the session keys.
+// The MITM proxy in this package intercepts live connections and can see
+// decrypted traffic because it generates certificates on-the-fly. However,
+// decrypting previously captured TLS traffic (e.g., from a pcap file) requires:
+//   1. The client's pre-master secret (from SSLKEYLOGFILE)
+//   2. The server's private key
+//   3. Proper session tracking
+// 
+// For live interception, use the proxy server directly.
+// For offline decryption, external tools like Wireshark with session keys are needed.
+//
+// This returns an error to make it clear that offline TLS decryption is not
+// supported by the MITM proxy component.
 func DecryptTLS(encrypted []byte, cert *tlsCert) ([]byte, error) {
-	// This is a placeholder
-	// Actual TLS decryption requires:
-	// 1. The client's pre-master secret
-	// 2. The server's private key
-	// 3. Proper session tracking
-	// This is beyond the scope of basic MITM
-	return nil, fmt.Errorf("TLS decryption not implemented - requires session keys")
+	return nil, fmt.Errorf("TLS decryption of pre-captured traffic not supported: requires session keys. Use live MITM interception or external tools with SSLKEYLOGFILE")
 }
 
 // ReadLine reads a line from a bufio.Reader

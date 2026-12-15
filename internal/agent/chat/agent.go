@@ -18,13 +18,13 @@ import (
 // Agent implements the Chat Agent for Cozen
 type Agent struct {
 	*core.BaseAgent
-	config         *Config
-	mu             sync.RWMutex
-	conversations  map[string]*Conversation
-	activeGoals    map[string]*core.Goal
-	activeIntents  map[string]*core.Intent
-	activeTasks    map[string]*core.Task
-	findings       []*core.Finding
+	config        *Config
+	mu            sync.RWMutex
+	conversations map[string]*Conversation
+	activeGoals   map[string]*core.Goal
+	activeIntents map[string]*core.Intent
+	activeTasks   map[string]*core.Task
+	findings      []*core.Finding
 	stopCleanup   core.StopSignal
 	stopListen    core.StopSignal
 }
@@ -41,24 +41,24 @@ type Config struct {
 
 // LLMConfig holds LLM-specific configuration for the Chat Agent
 type LLMConfig struct {
-	Enabled        bool
-	Model          string
-	Provider       string
-	MaxTokens      int
-	Temperature    float64
-	SystemPrompt   string
-	UserPrompt     string
+	Enabled      bool
+	Model        string
+	Provider     string
+	MaxTokens    int
+	Temperature  float64
+	SystemPrompt string
+	UserPrompt   string
 }
 
 // Conversation represents a chat conversation with an operator
 type Conversation struct {
-	ID            string                 `json:"id"`
-	OperatorID    string                 `json:"operator_id"`
-	Messages      []*ChatMessage         `json:"messages"`
-	ActiveGoalID  string                 `json:"active_goal_id,omitempty"`
-	CreatedAt     time.Time              `json:"created_at"`
-	UpdatedAt     time.Time              `json:"updated_at"`
-	Metadata      map[string]interface{} `json:"metadata,omitempty"`
+	ID           string                 `json:"id"`
+	OperatorID   string                 `json:"operator_id"`
+	Messages     []*ChatMessage         `json:"messages"`
+	ActiveGoalID string                 `json:"active_goal_id,omitempty"`
+	CreatedAt    time.Time              `json:"created_at"`
+	UpdatedAt    time.Time              `json:"updated_at"`
+	Metadata     map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // ChatMessage represents a message in a conversation
@@ -72,18 +72,18 @@ type ChatMessage struct {
 
 // Summary represents a summary of the current system state
 type Summary struct {
-	ActiveGoals    int                    `json:"active_goals"`
-	CompletedGoals int                    `json:"completed_goals"`
-	PendingIntents int                    `json:"pending_intents"`
-	AssignedIntents int                   `json:"assigned_intents"`
-	CompletedIntents int                  `json:"completed_intents"`
-	RunningTasks   int                    `json:"running_tasks"`
-	TotalFindings  int                    `json:"total_findings"`
-	CriticalFindings int                  `json:"critical_findings"`
-	HighFindings    int                    `json:"high_findings"`
-	MediumFindings  int                   `json:"medium_findings"`
-	LowFindings     int                    `json:"low_findings"`
-	RecentActivity  []string               `json:"recent_activity"`
+	ActiveGoals      int      `json:"active_goals"`
+	CompletedGoals   int      `json:"completed_goals"`
+	PendingIntents   int      `json:"pending_intents"`
+	AssignedIntents  int      `json:"assigned_intents"`
+	CompletedIntents int      `json:"completed_intents"`
+	RunningTasks     int      `json:"running_tasks"`
+	TotalFindings    int      `json:"total_findings"`
+	CriticalFindings int      `json:"critical_findings"`
+	HighFindings     int      `json:"high_findings"`
+	MediumFindings   int      `json:"medium_findings"`
+	LowFindings      int      `json:"low_findings"`
+	RecentActivity   []string `json:"recent_activity"`
 }
 
 // ProgressUpdate represents a progress update for a goal or intent
@@ -100,25 +100,25 @@ type ProgressUpdate struct {
 
 // Hint represents a hint injected by the operator
 type Hint struct {
-	ID        string                 `json:"id"`
-	TargetID  string                 `json:"target_id"` // goal_id, intent_id, or task_id
+	ID         string                 `json:"id"`
+	TargetID   string                 `json:"target_id"`   // goal_id, intent_id, or task_id
 	TargetType string                 `json:"target_type"` // "goal", "intent", "task"
-	Content   string                 `json:"content"`
-	Priority  int                    `json:"priority"` // 1-10
-	CreatedAt time.Time              `json:"created_at"`
-	OperatorID string                `json:"operator_id"`
-	Metadata  map[string]interface{} `json:"metadata,omitempty"`
+	Content    string                 `json:"content"`
+	Priority   int                    `json:"priority"` // 1-10
+	CreatedAt  time.Time              `json:"created_at"`
+	OperatorID string                 `json:"operator_id"`
+	Metadata   map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // Reprioritization represents a manual reprioritization request
 type Reprioritization struct {
-	ID        string                 `json:"id"`
-	TargetID  string                 `json:"target_id"`
-	TargetType string                 `json:"target_type"` // "intent", "task"
-	NewPriority int                   `json:"new_priority"` // 1-10
-	Reason    string                 `json:"reason"`
-	CreatedAt time.Time              `json:"created_at"`
-	OperatorID string                `json:"operator_id"`
+	ID          string    `json:"id"`
+	TargetID    string    `json:"target_id"`
+	TargetType  string    `json:"target_type"`  // "intent", "task"
+	NewPriority int       `json:"new_priority"` // 1-10
+	Reason      string    `json:"reason"`
+	CreatedAt   time.Time `json:"created_at"`
+	OperatorID  string    `json:"operator_id"`
 }
 
 // NewAgent creates a new Chat Agent
@@ -126,7 +126,7 @@ func NewAgent(graphClient core.GraphClient, llmClient core.LLMClient, config *Co
 	if config == nil {
 		config = &Config{}
 	}
-	
+
 	// Apply defaults for zero/empty values
 	if config.ConversationTimeout <= 0 {
 		config.ConversationTimeout = 1 * time.Hour
@@ -359,29 +359,77 @@ func (a *Agent) GetSystemSummary(ctx context.Context) (*Summary, error) {
 	a.mu.RUnlock()
 
 	return &Summary{
-		ActiveGoals:    activeGoals,
-		CompletedGoals: completedGoals,
-		PendingIntents: pendingIntents,
-		AssignedIntents: assignedIntents,
+		ActiveGoals:      activeGoals,
+		CompletedGoals:   completedGoals,
+		PendingIntents:   pendingIntents,
+		AssignedIntents:  assignedIntents,
 		CompletedIntents: completedIntents,
-		RunningTasks:   runningTasks,
-		TotalFindings:  totalFindings,
+		RunningTasks:     runningTasks,
+		TotalFindings:    totalFindings,
 		CriticalFindings: criticalFindings,
-		HighFindings:    highFindings,
-		MediumFindings:  mediumFindings,
-		LowFindings:     lowFindings,
-		RecentActivity:  recentActivity,
+		HighFindings:     highFindings,
+		MediumFindings:   mediumFindings,
+		LowFindings:      lowFindings,
+		RecentActivity:   recentActivity,
 	}, nil
 }
 
-// getRecentActivity returns recent activity messages
+// getRecentActivity returns recent activity messages from the knowledge graph
 func (a *Agent) getRecentActivity(count int) []string {
-	// This would query the message bus or log in the real implementation
-	// For now, return a placeholder
-	return []string{
-		"System initialized",
-		"Ready for operator input",
+	ctx := context.Background()
+	var activities []string
+
+	// Query recent goals
+	goals, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": "goal"}, count, 0)
+	if err == nil {
+		for _, g := range goals {
+			if title, ok := g.Data["title"].(string); ok {
+				if status, ok := g.Data["status"].(string); ok {
+					activities = append(activities, fmt.Sprintf("Goal '%s' - %s", title, status))
+				}
+			}
+		}
 	}
+
+	// Query recent findings
+	findings, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": "finding"}, count, 0)
+	if err == nil {
+		for _, f := range findings {
+			if title, ok := f.Data["title"].(string); ok {
+				if sev, ok := f.Data["severity"].(string); ok {
+					activities = append(activities, fmt.Sprintf("Found %s - %s", sev, title))
+				}
+			}
+		}
+	}
+
+	// Query recent intents
+	intents, err := a.GraphClient.QueryNodes(ctx,
+		map[string]interface{}{"type": "intent"}, count, 0)
+	if err == nil {
+		for _, i := range intents {
+			if title, ok := i.Data["title"].(string); ok {
+				if status, ok := i.Data["status"].(string); ok {
+					activities = append(activities, fmt.Sprintf("Intent '%s' - %s", title, status))
+				}
+			}
+		}
+	}
+
+	// If we still don't have enough, add system messages
+	if len(activities) < count {
+		activities = append(activities, "System initialized")
+		activities = append(activities, "Ready for operator input")
+	}
+
+	// Return at most count items
+	if len(activities) > count {
+		activities = activities[:count]
+	}
+
+	return activities
 }
 
 // GetGoalProgress returns progress for a specific goal
@@ -477,10 +525,10 @@ func (a *Agent) InjectHint(ctx context.Context, operatorID, targetID, targetType
 	}
 
 	a.Logger.WithFields(logrus.Fields{
-		"hint_id":    hint.ID,
-		"target_id":  targetID,
+		"hint_id":     hint.ID,
+		"target_id":   targetID,
 		"target_type": targetType,
-		"priority":   priority,
+		"priority":    priority,
 	}).Info("Hint injected")
 
 	// Broadcast hint to relevant agents
@@ -494,13 +542,13 @@ func (a *Agent) InjectHint(ctx context.Context, operatorID, targetID, targetType
 // storeHint stores a hint in the knowledge graph
 func (a *Agent) storeHint(ctx context.Context, hint *Hint) error {
 	data := map[string]interface{}{
-		"hint_id":      hint.ID,
-		"target_id":    hint.TargetID,
-		"target_type":  hint.TargetType,
-		"content":      hint.Content,
-		"priority":     hint.Priority,
-		"operator_id":  hint.OperatorID,
-		"created_at":   hint.CreatedAt.Format(time.RFC3339),
+		"hint_id":     hint.ID,
+		"target_id":   hint.TargetID,
+		"target_type": hint.TargetType,
+		"content":     hint.Content,
+		"priority":    hint.Priority,
+		"operator_id": hint.OperatorID,
+		"created_at":  hint.CreatedAt.Format(time.RFC3339),
 	}
 
 	_, err := a.GraphClient.CreateNode(ctx, "hint", data)
@@ -556,13 +604,13 @@ func (a *Agent) Reprioritize(ctx context.Context, operatorID, targetID, targetTy
 	}
 
 	reprioritization := &Reprioritization{
-		ID:         uuid.New().String(),
-		TargetID:   targetID,
-		TargetType: targetType,
+		ID:          uuid.New().String(),
+		TargetID:    targetID,
+		TargetType:  targetType,
 		NewPriority: newPriority,
-		Reason:     reason,
-		CreatedAt:  time.Now(),
-		OperatorID: operatorID,
+		Reason:      reason,
+		CreatedAt:   time.Now(),
+		OperatorID:  operatorID,
 	}
 
 	// Update the target in our local state
@@ -582,7 +630,7 @@ func (a *Agent) Reprioritize(ctx context.Context, operatorID, targetID, targetTy
 			// For now, just log the reprioritization
 			if err := a.updateTaskMetadata(ctx, targetID, map[string]interface{}{
 				"manual_priority_override": newPriority,
-				"manual_priority_reason":  reason,
+				"manual_priority_reason":   reason,
 			}); err != nil {
 				a.Logger.WithError(err).Debug("Failed to update task metadata in graph")
 				// Continue anyway - we've logged the reprioritization
@@ -739,7 +787,7 @@ func (a *Agent) GetConversationHistory(ctx context.Context, conversationID strin
 	if limit <= 0 {
 		return conv.Messages, nil
 	}
-	
+
 	start := 0
 	if len(conv.Messages) > limit {
 		start = len(conv.Messages) - limit
@@ -753,8 +801,8 @@ func (a *Agent) SendNotification(ctx context.Context, operatorID, message, notif
 	// In a real implementation, this would send a WebSocket message
 	// or other real-time notification to the operator
 	a.Logger.WithFields(logrus.Fields{
-		"operator_id":    operatorID,
-		"message":        message,
+		"operator_id":       operatorID,
+		"message":           message,
 		"notification_type": notificationType,
 	}).Info("Sending notification to operator")
 
@@ -847,16 +895,16 @@ func (a *Agent) loadIntents(ctx context.Context) (map[string]*core.Intent, error
 	intents := make(map[string]*core.Intent)
 	for _, node := range nodes {
 		intent := &core.Intent{
-			ID:           node.ID,
-			GoalID:       extractString(node.Data, "goal_id"),
-			Title:        extractString(node.Data, "title"),
-			Description:  extractString(node.Data, "description"),
-			Priority:     extractInt(node.Data, "priority"),
-			Status:       extractString(node.Data, "status"),
+			ID:             node.ID,
+			GoalID:         extractString(node.Data, "goal_id"),
+			Title:          extractString(node.Data, "title"),
+			Description:    extractString(node.Data, "description"),
+			Priority:       extractInt(node.Data, "priority"),
+			Status:         extractString(node.Data, "status"),
 			AssignedWorker: extractString(node.Data, "assigned_worker"),
-			Parameters:   extractMap(node.Data, "parameters"),
-			CreatedAt:    node.CreatedAt,
-			UpdatedAt:    node.UpdatedAt,
+			Parameters:     extractMap(node.Data, "parameters"),
+			CreatedAt:      node.CreatedAt,
+			UpdatedAt:      node.UpdatedAt,
 		}
 
 		intents[intent.ID] = intent
@@ -1029,6 +1077,7 @@ func (a *Agent) handleFindingDiscovered(ctx context.Context, msg core.Message) e
 
 	return nil
 }
+
 // handleChatMessage handles chat messages
 func (a *Agent) handleChatMessage(ctx context.Context, msg core.Message) error {
 	// For now, just log the message
