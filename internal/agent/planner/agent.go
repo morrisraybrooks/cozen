@@ -964,9 +964,11 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 	}
 
 	// Rule 6: Credential audit — try default/weak logins, one each.
+	// Also trigger on "exploit" since exploitation typically requires credentials
 	if strings.Contains(titleLower, "credential") || strings.Contains(titleLower, "hole") ||
 		strings.Contains(titleLower, "hunt") || strings.Contains(titleLower, "get in") ||
-		strings.Contains(titleLower, "login") || strings.Contains(titleLower, "weak") {
+		strings.Contains(titleLower, "login") || strings.Contains(titleLower, "weak") ||
+		strings.Contains(titleLower, "exploit") {
 		intents = append(intents, createIntent(goal.ID, "Credential Audit",
 			fmt.Sprintf("Try default credentials against services on %s", target), 2, target, targetType))
 	}
@@ -1186,15 +1188,14 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 			continue
 		}
 
-		// Find all active goals that have this target or similar targets
-		// Query for all pending/active goals
+		// Find all goals (we'll filter by target ourselves)
+		// Query for all goals - the status filter with array was causing encoding issues
 		goals, err := a.GraphClient.QueryNodes(ctx,
 			map[string]interface{}{
 				"type": "goal",
-				"status": []string{"pending", "in_progress", "active"},
 			}, 100, 0)
 		if err != nil {
-			a.Logger.WithError(err).Warn("Failed to query for active goals")
+			a.Logger.WithError(err).Warn("Failed to query for goals")
 			continue
 		}
 
@@ -1218,12 +1219,15 @@ func (a *Agent) createExploitIntentsFromFindings(ctx context.Context) {
 			// Try to find a goal for this target, or use the original goal
 			goalID := originalGoalID
 			for _, g := range goals {
-				if g.Data["id"].(string) != originalGoalID {
-					// Check if this goal targets the same IP
-					if g.Data["target"].(string) == target {
-						goalID = g.ID
-						break
-					}
+				// Safely extract fields with nil checks
+				gID, ok1 := g.Data["id"].(string)
+				gTarget, ok2 := g.Data["target"].(string)
+				if !ok1 || !ok2 {
+					continue
+				}
+				if gID != originalGoalID && gTarget == target {
+					goalID = g.ID
+					break
 				}
 			}
 
