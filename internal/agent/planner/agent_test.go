@@ -709,3 +709,88 @@ func TestPlanCycle_GoalStaysOpenWhileIntentRuns(t *testing.T) {
 		}
 	}
 }
+
+// scriptedLLM returns a fixed reply (or error) so the planner's LLM path can
+// be tested without a model.
+type scriptedLLM struct {
+	reply string
+	err   error
+}
+
+func (s *scriptedLLM) SendRequest(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &core.LLMResponse{Content: s.reply}, nil
+}
+func (s *scriptedLLM) SendStreamingRequest(ctx context.Context, req core.LLMRequest) (<-chan core.LLMResponse, error) {
+	return nil, nil
+}
+
+func TestParsePlanSteps(t *testing.T) {
+	in := "Here is the plan:\n```json\n[{\"type\":\"network_enumeration\",\"priority\":1,\"description\":\"recon\"}," +
+		"{\"type\":\"vulnerability_scan\",\"priority\":2}]\n```\nDone."
+	steps, err := parsePlanSteps(in)
+	if err != nil {
+		t.Fatalf("parsePlanSteps: %v", err)
+	}
+	if len(steps) != 2 || steps[0].Type != "network_enumeration" || steps[1].Priority != 2 {
+		t.Fatalf("unexpected steps: %+v", steps)
+	}
+	if _, err := parsePlanSteps("no array here"); err == nil {
+		t.Error("expected error when no JSON array present")
+	}
+}
+
+func TestCreateIntentsLLM_ValidPlan(t *testing.T) {
+	plan := `[{"type":"exposure_audit","priority":1,"description":"what's open"},
+	          {"type":"credential_audit","priority":2},
+	          {"type":"not_a_real_type","priority":3},
+	          {"type":"exposure_audit","priority":4}]`
+	agent := NewAgent(&MockGraphClient{}, &scriptedLLM{reply: plan},
+		&Config{MaxIntentsPerCycle: 10, MaxActiveIntents: 20,
+			LLMConfig: LLMConfig{Enabled: true}})
+	goal := &core.Goal{ID: "g1", Title: "find the holes and exploit them",
+		ScopeBoundaries: map[string]interface{}{"target": "192.168.0.169", "target_type": "ip"}}
+
+	intents, err := agent.createIntentsLLM(context.Background(), goal)
+	if err != nil {
+		t.Fatalf("createIntentsLLM: %v", err)
+	}
+	// Two valid, deduped, order preserved; unknown type and duplicate dropped.
+	if len(intents) != 2 {
+		t.Fatalf("expected 2 intents, got %d: %+v", len(intents), intents)
+	}
+	if intents[0].Parameters["type"] != "exposure_audit" {
+		t.Errorf("step 0 type = %v", intents[0].Parameters["type"])
+	}
+	if intents[1].Parameters["type"] != "credential_audit" {
+		t.Errorf("step 1 type = %v", intents[1].Parameters["type"])
+	}
+	if intents[0].Parameters["target"] != "192.168.0.169" {
+		t.Errorf("target not set: %v", intents[0].Parameters["target"])
+	}
+}
+
+func TestCreateIntentsLLM_ErrorAndEmpty(t *testing.T) {
+	goal := &core.Goal{ID: "g1", Title: "scan it",
+		ScopeBoundaries: map[string]interface{}{"target": "10.0.0.1", "target_type": "ip"}}
+
+	// Transport error -> error returned (caller falls back).
+	a1 := NewAgent(&MockGraphClient{}, &scriptedLLM{err: context.DeadlineExceeded},
+		&Config{MaxIntentsPerCycle: 10, LLMConfig: LLMConfig{Enabled: true}})
+	if _, err := a1.createIntentsLLM(context.Background(), goal); err == nil {
+		t.Error("expected error on transport failure")
+	}
+
+	// Answered but no valid steps -> empty slice, no error (caller falls back).
+	a2 := NewAgent(&MockGraphClient{}, &scriptedLLM{reply: `[{"type":"bogus"}]`},
+		&Config{MaxIntentsPerCycle: 10, LLMConfig: LLMConfig{Enabled: true}})
+	intents, err := a2.createIntentsLLM(context.Background(), goal)
+	if err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if len(intents) != 0 {
+		t.Errorf("expected 0 valid intents, got %d", len(intents))
+	}
+}

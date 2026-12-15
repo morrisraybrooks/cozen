@@ -4,6 +4,7 @@ package planner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -444,7 +445,141 @@ func (a *Agent) createIntentsForGoalLocked(ctx context.Context, goal *core.Goal)
 	if len(a.activeIntents) >= a.config.MaxActiveIntents {
 		return nil, fmt.Errorf("max active intents reached")
 	}
+
+	// Prefer a real plan from the model: it reads the goal's own words and
+	// picks an ordered set of known step types, instead of matching keywords
+	// in the title. The keyword rules remain as the fallback for when no
+	// model is configured, the call fails, or it returns nothing usable, so
+	// planning is never worse than before.
+	if a.config.LLMConfig.Enabled && a.LLMClient != nil {
+		intents, err := a.createIntentsLLM(ctx, goal)
+		if err != nil {
+			a.Logger.WithError(err).WithField("goal_id", goal.ID).
+				Warn("LLM planning failed; falling back to keyword rules")
+		} else if len(intents) == 0 {
+			a.Logger.WithField("goal_id", goal.ID).
+				Warn("LLM planning returned no usable steps; falling back to keyword rules")
+		} else {
+			a.Logger.WithFields(logrus.Fields{
+				"goal_id": goal.ID,
+				"steps":   len(intents),
+			}).Info("Planner built an LLM plan")
+			return a.finalizeAndStore(ctx, intents), nil
+		}
+	}
+
 	return a.createIntentsRuleBased(ctx, goal)
+}
+
+// allowedIntentTypes are the step types a Worker knows how to run (see the
+// worker's mapIntentToCommand). The model must choose only from these; any
+// other type is dropped so the plan stays runnable.
+var allowedIntentTypes = map[string]string{
+	"network_enumeration": "Network Enumeration",
+	"service_enumeration": "Service Enumeration",
+	"vulnerability_scan":  "Vulnerability Scan",
+	"web_testing":         "Web Testing",
+	"exposure_audit":      "Exposure Audit",
+	"credential_audit":    "Credential Audit",
+	"general_assessment":  "General Assessment",
+}
+
+// llmPlanStep is one step the model returns.
+type llmPlanStep struct {
+	Type        string `json:"type"`
+	Priority    int    `json:"priority"`
+	Description string `json:"description"`
+}
+
+// createIntentsLLM asks the model to break the goal into an ordered plan
+// drawn only from the known step types. The model never writes commands: it
+// only selects step types, and the Worker builds the actual tool command for
+// each. Returns an error on a transport/parse failure; returns an empty slice
+// (no error) when the model answered but named no valid steps, so the caller
+// can fall back.
+func (a *Agent) createIntentsLLM(ctx context.Context, goal *core.Goal) ([]*core.Intent, error) {
+	targetType := extractString(goal.ScopeBoundaries, "target_type")
+	target := extractString(goal.ScopeBoundaries, "target")
+
+	types := make([]string, 0, len(allowedIntentTypes))
+	for t := range allowedIntentTypes {
+		types = append(types, t)
+	}
+	sort.Strings(types)
+
+	system := "You are the planning stage of an authorized penetration-testing " +
+		"harness. Break the operator's goal into an ordered plan of concrete " +
+		"steps. Choose ONLY from this exact list of step types:\n- " +
+		strings.Join(types, "\n- ") +
+		"\nReturn ONLY a JSON array, no prose, each element " +
+		`{"type":"<one of the list>","priority":<1=first>,"description":"<short>"}. ` +
+		"Order the steps the way a tester would run them (recon before exploitation). " +
+		"Use each type at most once. Do not invent step types and do not write shell commands."
+
+	user := fmt.Sprintf("Goal: %s\nTarget: %s\nTarget type: %s\nReturn the JSON plan.",
+		goal.Title, target, targetType)
+
+	maxTokens := a.config.LLMConfig.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 512
+	}
+	resp, err := a.LLMClient.SendRequest(ctx, core.LLMRequest{
+		Messages: []core.LLMMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
+		},
+		Temperature: a.config.LLMConfig.Temperature,
+		MaxTokens:   maxTokens,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("llm request failed: %w", err)
+	}
+	if resp == nil || strings.TrimSpace(resp.Content) == "" {
+		return nil, fmt.Errorf("llm returned empty content")
+	}
+
+	steps, err := parsePlanSteps(resp.Content)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse plan: %w", err)
+	}
+
+	// Build intents from valid, de-duplicated steps, preserving model order.
+	seen := make(map[string]bool)
+	var intents []*core.Intent
+	for _, s := range steps {
+		t := strings.ToLower(strings.TrimSpace(s.Type))
+		title, ok := allowedIntentTypes[t]
+		if !ok || seen[t] {
+			continue
+		}
+		seen[t] = true
+		priority := s.Priority
+		if priority <= 0 {
+			priority = len(intents) + 1
+		}
+		desc := strings.TrimSpace(s.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("%s on %s", title, target)
+		}
+		intents = append(intents, createIntent(goal.ID, title, desc, priority, target, targetType))
+	}
+
+	return intents, nil
+}
+
+// parsePlanSteps extracts the JSON array of steps from a model reply,
+// tolerating ```json fences and leading/trailing prose.
+func parsePlanSteps(content string) ([]llmPlanStep, error) {
+	start := strings.Index(content, "[")
+	end := strings.LastIndex(content, "]")
+	if start < 0 || end < 0 || end <= start {
+		return nil, fmt.Errorf("no JSON array found in reply")
+	}
+	var steps []llmPlanStep
+	if err := json.Unmarshal([]byte(content[start:end+1]), &steps); err != nil {
+		return nil, err
+	}
+	return steps, nil
 }
 
 // createIntentsRuleBased creates intents using predefined rules
@@ -486,6 +621,27 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 		intents = append(intents, intent)
 	}
 
+	// Rule 5: Exposure audit — which services are open to the network.
+	if strings.Contains(titleLower, "expos") || strings.Contains(titleLower, "hole") ||
+		strings.Contains(titleLower, "hunt") || strings.Contains(titleLower, "listening") {
+		intents = append(intents, createIntent(goal.ID, "Exposure Audit",
+			fmt.Sprintf("Check which services on %s are exposed to the network", target), 1, target, targetType))
+	}
+
+	// Rule 6: Credential audit — try default/weak logins, one each.
+	if strings.Contains(titleLower, "credential") || strings.Contains(titleLower, "hole") ||
+		strings.Contains(titleLower, "hunt") || strings.Contains(titleLower, "get in") ||
+		strings.Contains(titleLower, "login") || strings.Contains(titleLower, "weak") {
+		intents = append(intents, createIntent(goal.ID, "Credential Audit",
+			fmt.Sprintf("Try default credentials against services on %s", target), 2, target, targetType))
+	}
+
+	// A hole hunt also runs the full vulnerability scan.
+	if strings.Contains(titleLower, "hole") || strings.Contains(titleLower, "hunt") {
+		intents = append(intents, createIntent(goal.ID, "Vulnerability Scan",
+			fmt.Sprintf("Perform vulnerability scan on %s", target), 1, target, targetType))
+	}
+
 	// Rule 5: Default intent if no specific rules matched
 	if len(intents) == 0 {
 		intent := createIntent(goal.ID, "General Assessment",
@@ -493,6 +649,13 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 		intents = append(intents, intent)
 	}
 
+	return a.finalizeAndStore(ctx, intents), nil
+}
+
+// finalizeAndStore sorts intents by priority, stamps a retry counter, caps
+// the batch to MaxIntentsPerCycle, and writes each to the graph. Shared by
+// the rule-based and LLM planning paths so they persist identically.
+func (a *Agent) finalizeAndStore(ctx context.Context, intents []*core.Intent) []*core.Intent {
 	// Sort intents by priority
 	sort.Slice(intents, func(i, j int) bool {
 		return intents[i].Priority < intents[j].Priority
@@ -532,7 +695,7 @@ func (a *Agent) createIntentsRuleBased(ctx context.Context, goal *core.Goal) ([]
 		}
 	}
 
-	return intents, nil
+	return intents
 }
 
 // createIntent creates a new intent with common fields

@@ -182,6 +182,14 @@ func main() {
 		MaxActiveIntents:    20,
 		CycleInterval:      config.Agents.CycleInterval,
 		MaxRetries:          3,
+		// Let the model build the plan from the goal's own words, choosing
+		// from the known step types. Falls back to keyword rules if no model
+		// is configured or the call fails.
+		LLMConfig: planner.LLMConfig{
+			Enabled:     true,
+			MaxTokens:   512,
+			Temperature: 0.2,
+		},
 	}
 
 	// Use the first worker count from config, default to 3
